@@ -306,7 +306,12 @@ module bp_be_scheduler
       if (rpc_install_v_i
           && (iwb_pkt_cast_i.ird_w_v | rpush_w_v_i
               | context_cache_line_w_v_i))
-        $error("%m: protected-RPC line write collides with another integer register write");
+        $error("%m: protected-RPC line write collision: rpc_tid=%0d line=%0d mask=%h iwb_v=%0b iwb_tid=%0d iwb_rd=%0d iwb_data=%h rpush_v=%0b context_v=%0b",
+               rpc_install_thread_id_i, rpc_install_line_index_i,
+               rpc_install_w_mask_i, iwb_pkt_cast_i.ird_w_v,
+               iwb_pkt_cast_i.thread_id, iwb_pkt_cast_i.rd_addr,
+               iwb_pkt_cast_i.rd_data, rpush_w_v_i,
+               context_cache_line_w_v_i);
     end
 `endif
   assign context_cache_scan_r_data_o = {irf_rs2, irf_rs1};
