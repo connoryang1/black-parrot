@@ -187,6 +187,7 @@ module bp_be_top
   logic context_cache_miss_pending_r;
   logic rpc_active_r;
   logic [vaddr_width_p-1:0] rpc_return_npc_r;
+  logic rpc_server_resume_valid_r;
   logic rpc_fault_recovery_enable_li;
   logic rpc_fault_unwind_li;
   logic rpc_prepare_v_lo;
@@ -205,6 +206,7 @@ module bp_be_top
   logic [dword_width_gp-1:0] rpc_descriptor_caller_badge_lo;
   logic [dword_width_gp-1:0] rpc_descriptor_config_lo;
   logic pending_rpc_call_v_r, pending_rpc_return_v_r;
+  logic pending_rpc_resume_v_r;
   logic [5:0][dpath_width_gp-1:0] pending_rpc_args_r;
   logic [context_id_width_p-1:0] context_cache_target_virtual_context_id_r;
   logic [context_id_width_p-1:0] context_cache_victim_virtual_context_id_r;
@@ -391,7 +393,7 @@ module bp_be_top
   wire [vaddr_width_p-1:0] csr_context_restore_npc_li =
     csr_context_cache_restore_v_li
     ? virtual_context_npc_r[context_cache_target_virtual_context_id_r]
-    : rpc_target_apc_write_v_li ? rpc_entry_li : ctx_npc_write_npc_lo;
+    : rpc_target_apc_write_v_li ? pending_ctxtsw_npc_r : ctx_npc_write_npc_lo;
   localparam [paddr_width_p-1:0] context_cache_image_base_lp = paddr_width_p'(64'h0000000087f00000);
   localparam int context_cache_image_stride_bytes_lp = 512;
   localparam int context_cache_image_gpr_base_word_lp = 8;
@@ -648,6 +650,8 @@ module bp_be_top
   wire [7:0] rpc_request_words_li = rpc_descriptor_config_lo[7:0];
   wire [7:0] rpc_reply_words_li = rpc_descriptor_config_lo[15:8];
   wire rpc_fault_completion_li = rpc_descriptor_config_lo[48];
+  wire rpc_thread_resume_li = rpc_descriptor_config_lo[49];
+  wire rpc_resume_call_li = rpc_thread_resume_li & rpc_server_resume_valid_r;
   wire [vaddr_width_p-1:0] rpc_entry_li =
     rpc_descriptor_server_entry_lo[0 +: vaddr_width_p];
   logic rpc_prepare_target_resident_v_li;
@@ -778,14 +782,19 @@ module bp_be_top
         rpc_install_w_data_li[10+i] = (i < pending_rpc_args_r[5][7:0])
                                       ? pending_rpc_args_r[i] : '0;
       end
-      rpc_install_w_mask_li[2] = 1'b1;
-      rpc_install_w_data_li[2] = rpc_descriptor_server_sp_lo;
-      rpc_install_w_mask_li[3] = 1'b1;
-      rpc_install_w_data_li[3] = rpc_descriptor_server_gp_lo;
-      rpc_install_w_mask_li[4] = 1'b1;
-      rpc_install_w_data_li[4] = rpc_descriptor_server_tp_lo;
-      rpc_install_w_mask_li[9] = 1'b1;
-      rpc_install_w_data_li[9] = rpc_descriptor_caller_badge_lo;
+      // A suspended passive hardware thread owns its stack and live GPRs.
+      // Only first entry installs the descriptor's C-runtime bootstrap state;
+      // later calls are the receive half of its preceding protected reply.
+      if (!pending_rpc_resume_v_r) begin
+        rpc_install_w_mask_li[2] = 1'b1;
+        rpc_install_w_data_li[2] = rpc_descriptor_server_sp_lo;
+        rpc_install_w_mask_li[3] = 1'b1;
+        rpc_install_w_data_li[3] = rpc_descriptor_server_gp_lo;
+        rpc_install_w_mask_li[4] = 1'b1;
+        rpc_install_w_data_li[4] = rpc_descriptor_server_tp_lo;
+        rpc_install_w_mask_li[9] = 1'b1;
+        rpc_install_w_data_li[9] = rpc_descriptor_caller_badge_lo;
+      end
       rpc_install_w_mask_li[15] = 1'b1;
       rpc_install_w_data_li[15] = pending_rpc_args_r[5];
     end else if (pending_rpc_return_v_r) begin
@@ -899,6 +908,7 @@ module bp_be_top
       pending_ctxtsw_asid_r <= '0;
       pending_rpc_call_v_r <= 1'b0;
       pending_rpc_return_v_r <= 1'b0;
+      pending_rpc_resume_v_r <= 1'b0;
       pending_rpc_args_r <= '0;
     end else begin
       if (ctxtsw_token_clear_v_li) begin
@@ -908,6 +918,7 @@ module bp_be_top
         spec_ctxtsw_state_r <= ctxtsw_token_finalize_v_li ? e_ctxtsw_finalized : e_ctxtsw_canceled;
         pending_rpc_call_v_r <= 1'b0;
         pending_rpc_return_v_r <= 1'b0;
+        pending_rpc_resume_v_r <= 1'b0;
       end
 
       if (ctxtsw_capture_v_li) begin
@@ -925,6 +936,7 @@ module bp_be_top
         pending_ctxtsw_asid_r <= fast_ctxtsw_target_asid_lo;
         pending_rpc_call_v_r <= fast_rpc_call_v_lo;
         pending_rpc_return_v_r <= fast_rpc_return_v_lo;
+        pending_rpc_resume_v_r <= fast_rpc_call_v_lo & rpc_resume_call_li;
         pending_rpc_args_r <= fast_rpc_args_lo;
       end
 
@@ -952,6 +964,22 @@ module bp_be_top
     end else if (rpc_fault_unwind_li
                  || (commit_pkt.ctxtsw & pending_rpc_return_v_r)) begin
       rpc_active_r <= 1'b0;
+    end
+  end
+
+  // The saved physical/virtual NPC already records PC+instruction-size when
+  // preturn commits. Publish eligibility only with that completed reply, and
+  // consume it on the next accepted call. Staging a proposed descriptor must
+  // not change a still-live generation; revoke invalidates it before reuse.
+  always_ff @(posedge clk_i) begin
+    if (reset_i || !rpc_descriptor_valid_lo || rpc_prepare_v_lo
+        || rpc_fault_unwind_li) begin
+      rpc_server_resume_valid_r <= 1'b0;
+    end else if (commit_pkt.ctxtsw & pending_rpc_call_v_r) begin
+      rpc_server_resume_valid_r <= 1'b0;
+    end else if (commit_pkt.ctxtsw & pending_rpc_return_v_r) begin
+      rpc_server_resume_valid_r <= rpc_thread_resume_li
+                                   & rpc_pending_reply_meta_valid_li;
     end
   end
 
@@ -1024,14 +1052,13 @@ module bp_be_top
           virtual_context_csr_valid_r[save_virtual_context_id_li] <= 1'b1;
         end
 
-        // A protected call always enters through the descriptor's fixed PC.
-        // Rebind the resident target's saved NPC on the commit edge as well
-        // as redirecting the frontend. Otherwise an immediate I-cache miss
-        // replays through the server's stale post-return continuation.
+        // Keep APC, saved NPC, and frontend redirect on the same captured
+        // target: the fixed entry, or the opt-in passive thread continuation.
+        // An immediate I-cache miss must replay that exact committed target.
         if (pending_rpc_call_v_r) begin
           if (pending_ctxtsw_physical_thread_id_r < num_threads_p)
-            context_npc_r[pending_ctxtsw_physical_thread_id_r] <= rpc_entry_li;
-          virtual_context_npc_r[rpc_server_context_li] <= rpc_entry_li;
+            context_npc_r[pending_ctxtsw_physical_thread_id_r] <= pending_ctxtsw_npc_r;
+          virtual_context_npc_r[rpc_server_context_li] <= pending_ctxtsw_npc_r;
         end
       end
 
@@ -1443,7 +1470,7 @@ module bp_be_top
       context_translation_en_lo = context_translation_en_r[rpc_caller_physical_thread_id_li];
       context_asid_lo = context_asid_r[rpc_caller_physical_thread_id_li];
     end else if (commit_pkt.ctxtsw & pending_rpc_call_v_r) begin
-      context_npc_lo = rpc_entry_li;
+      context_npc_lo = pending_ctxtsw_npc_r;
       context_priv_mode_lo = context_priv_mode_r[pending_ctxtsw_physical_thread_id_r];
       context_translation_en_lo = context_translation_en_r[pending_ctxtsw_physical_thread_id_r];
       context_asid_lo = context_asid_r[pending_ctxtsw_physical_thread_id_r];
@@ -1491,7 +1518,8 @@ module bp_be_top
 
   always_comb begin
     if (fast_rpc_call_v_lo) begin
-      fast_ctxtsw_target_npc_lo = rpc_entry_li;
+      fast_ctxtsw_target_npc_lo = rpc_resume_call_li
+        ? context_npc_r[fast_ctxtsw_target_physical_thread_id_li] : rpc_entry_li;
       fast_ctxtsw_target_priv_mode_lo = context_priv_mode_r[fast_ctxtsw_target_physical_thread_id_li];
       fast_ctxtsw_target_translation_en_lo = context_translation_en_r[fast_ctxtsw_target_physical_thread_id_li];
       fast_ctxtsw_target_asid_lo = context_asid_r[fast_ctxtsw_target_physical_thread_id_li];
