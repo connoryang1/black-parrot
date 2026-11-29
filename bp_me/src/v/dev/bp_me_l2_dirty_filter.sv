@@ -80,12 +80,15 @@ module bp_me_l2_dirty_filter
   {
     logic                         v;
     logic                         dirty;
+    // A write-back DMA of the line was the last DMA seen while writes were
+    // pending: the L2 no longer holds the line (refill clears this bit).
+    logic                         wb;
     logic [pending_width_p-1:0]   pending;
     logic [tag_width_lp-1:0]      tag;
   } entry_s;
   typedef entry_s [ways_p-1:0] row_s;
 
-  typedef enum logic [1:0] {e_ev_clean, e_ev_ack, e_ev_write} ev_e;
+  typedef enum logic [1:0] {e_ev_clean, e_ev_ack, e_ev_write, e_ev_clean_wb} ev_e;
   typedef struct packed
   {
     ev_e                          kind;
@@ -171,7 +174,7 @@ module bp_me_l2_dirty_filter
     begin : dma_ev
       wire [line_width_lp-1:0] dline = dma_addr_i[b][daddr_width_p-1:l2_block_offset_width_lp];
       assign push_v[b] = dma_accept_i[b];
-      assign push_ev[b] = '{kind: e_ev_clean, row: row_of(lg_l2_banks_lp'(b), dline), tag: tag_of(dline)};
+      assign push_ev[b] = '{kind: dma_write_i[b] ? e_ev_clean_wb : e_ev_clean, row: row_of(lg_l2_banks_lp'(b), dline), tag: tag_of(dline)};
     end
   assign push_v[l2_banks_p] = rev_ack_v;
   assign push_ev[l2_banks_p] = '{kind: e_ev_ack, row: row_of(rev_bank, rev_line), tag: tag_of(rev_line)};
@@ -205,10 +208,15 @@ module bp_me_l2_dirty_filter
       wr_row = rd_row;
       set_sticky = 1'b0;
       unique case (head_ev.kind)
-        e_ev_clean:
+        e_ev_clean, e_ev_clean_wb:
           for (int w = 0; w < ways_p; w++)
-            if (rd_row[w].v & (rd_row[w].tag == head_ev.tag) & (rd_row[w].pending == '0))
-              wr_row[w] = '0;
+            if (rd_row[w].v & (rd_row[w].tag == head_ev.tag))
+              begin
+                if (rd_row[w].pending == '0)
+                  wr_row[w] = '0;
+                else
+                  wr_row[w].wb = (head_ev.kind == e_ev_clean_wb);
+              end
         e_ev_ack:
           for (int w = 0; w < ways_p; w++)
             if (rd_row[w].v & (rd_row[w].tag == head_ev.tag))
@@ -216,6 +224,10 @@ module bp_me_l2_dirty_filter
                 if (rd_row[w].pending != '0)
                   wr_row[w].pending = rd_row[w].pending - 1'b1;
                 wr_row[w].dirty = 1'b1;
+                // Last acknowledgement after the L2 wrote the line back (and
+                // did not refill it since): every write is in that write-back.
+                if ((rd_row[w].pending == pending_width_p'(1)) & rd_row[w].wb)
+                  wr_row[w] = '0;
               end
         default: // e_ev_write
           begin
@@ -235,7 +247,7 @@ module bp_me_l2_dirty_filter
                 if (!placed & ~rd_row[w].v)
                   begin
                     placed = 1'b1;
-                    wr_row[w] = '{v: 1'b1, dirty: 1'b0, pending: pending_width_p'(1), tag: head_ev.tag};
+                    wr_row[w] = '{v: 1'b1, dirty: 1'b0, wb: 1'b0, pending: pending_width_p'(1), tag: head_ev.tag};
                   end
             if (!found & !placed)
               set_sticky = 1'b1;
@@ -412,6 +424,9 @@ module bp_me_l2_dirty_filter_ref
   {
     logic                         v;
     logic                         dirty;
+    // A write-back DMA of the line was the last DMA seen while writes were
+    // pending: the L2 no longer holds the line (refill clears this bit).
+    logic                         wb;
     logic [pending_width_p-1:0]   pending;
     logic [line_width_lp-1:0]     line;
   } entry_s;
@@ -526,9 +541,13 @@ module bp_me_l2_dirty_filter_ref
               logic [line_width_lp-1:0] dline;
               dline = dma_addr_i[b][daddr_width_p-1:l2_block_offset_width_lp];
               for (int w = 0; w < ways_p; w++)
-                if (entry_r[b][set_of(dline)][w].v & (entry_r[b][set_of(dline)][w].line == dline)
-                    & (entry_r[b][set_of(dline)][w].pending == '0))
-                  entry_r[b][set_of(dline)][w] = '0;
+                if (entry_r[b][set_of(dline)][w].v & (entry_r[b][set_of(dline)][w].line == dline))
+                  begin
+                    if (entry_r[b][set_of(dline)][w].pending == '0)
+                      entry_r[b][set_of(dline)][w] = '0;
+                    else
+                      entry_r[b][set_of(dline)][w].wb = dma_write_i[b];
+                  end
             end
 
         // Acknowledged write: one fewer queued, and the L2 copy is now dirty.
@@ -537,10 +556,15 @@ module bp_me_l2_dirty_filter_ref
             if (entry_r[rev_bank][set_of(rev_line)][w].v
                 & (entry_r[rev_bank][set_of(rev_line)][w].line == rev_line))
               begin
+                logic last_after_wb;
+                last_after_wb = (entry_r[rev_bank][set_of(rev_line)][w].pending == pending_width_p'(1))
+                                & entry_r[rev_bank][set_of(rev_line)][w].wb;
                 if (entry_r[rev_bank][set_of(rev_line)][w].pending != '0)
                   entry_r[rev_bank][set_of(rev_line)][w].pending
                     = entry_r[rev_bank][set_of(rev_line)][w].pending - 1'b1;
                 entry_r[rev_bank][set_of(rev_line)][w].dirty = 1'b1;
+                if (last_after_wb)
+                  entry_r[rev_bank][set_of(rev_line)][w] = '0;
               end
 
         // Accepted write message: allocate or bump the line's entry.
@@ -565,7 +589,7 @@ module bp_me_l2_dirty_filter_ref
                   begin
                     placed = 1'b1;
                     entry_r[fwd_bank][set_of(fwd_line)][w] =
-                      '{v: 1'b1, dirty: 1'b0, pending: pending_width_p'(1), line: fwd_line};
+                      '{v: 1'b1, dirty: 1'b0, wb: 1'b0, pending: pending_width_p'(1), line: fwd_line};
                   end
             if (!found & !placed)
               sticky_r[fwd_bank][set_of(fwd_line)] = 1'b1;
