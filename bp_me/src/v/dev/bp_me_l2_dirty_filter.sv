@@ -11,7 +11,7 @@
  * the slice, is reported dirty. False positives only send a replay through the
  * L2, which is always correct.
  *
- *   write message fully accepted at the slice input : entry pending += 1
+ *   write message first beat accepted at the slice  : entry pending += 1
  *   write/AMO acknowledgement leaves the slice        : pending -= 1, dirty = 1
  *   L2 DMA write-back or refill of the line           : entry cleared if pending == 0
  *
@@ -37,7 +37,12 @@ module bp_me_l2_dirty_filter
    `declare_bp_proc_params(bp_params_p)
    `declare_bp_bedrock_if_widths(paddr_width_p, lce_id_width_p, cce_id_width_p, did_width_p, lce_assoc_p)
    , parameter num_query_p = 1
+`ifdef BP_L2_FILTER_WAYS
+   // Simulation stress only: a small table makes transient row overflow common.
+   , parameter ways_p = `BP_L2_FILTER_WAYS
+`else
    , parameter ways_p = l2_assoc_p + 4
+`endif
    , parameter pending_width_p = 4
 `ifdef BP_L2_FILTER_BACKPRESSURE
    , parameter queue_els_p = 16
@@ -96,8 +101,8 @@ module bp_me_l2_dirty_filter
     logic [tag_width_lp-1:0]      tag;
   } event_s;
 
-  // Last beat of each multi-beat message, so a message counts once.
-  logic fwd_last_lo, rev_last_lo;
+  // First and last beat of each multi-beat message, so a message counts once.
+  logic fwd_last_lo, fwd_first_lo, rev_last_lo;
   bp_me_stream_pump_control
    #(.bp_params_p(bp_params_p)
      ,.stream_mask_p(mem_fwd_stream_mask_gp)
@@ -108,7 +113,7 @@ module bp_me_l2_dirty_filter
    fwd_pump
     (.clk_i(clk_i), .reset_i(reset_i)
      ,.header_i(fwd_header_i), .ack_i(fwd_accept_i)
-     ,.addr_o(), .first_o(), .critical_o(), .last_o(fwd_last_lo)
+     ,.addr_o(), .first_o(fwd_first_lo), .critical_o(), .last_o(fwd_last_lo)
      );
   bp_me_stream_pump_control
    #(.bp_params_p(bp_params_p)
@@ -164,7 +169,9 @@ module bp_me_l2_dirty_filter
   wire [line_width_lp-1:0] rev_line = hash_daddr_lo[1][daddr_width_p-1:l2_block_offset_width_lp];
   wire [lg_l2_banks_lp-1:0] fwd_bank = (l2_banks_p > 1) ? hash_bank_lo[0] : '0;
   wire [lg_l2_banks_lp-1:0] rev_bank = (l2_banks_p > 1) ? hash_bank_lo[1] : '0;
-  wire fwd_write_v = fwd_accept_i & fwd_last_lo & fwd_is_write & hash_dram_lo[0];
+  // A write counts at its first beat: the slice may acknowledge a multi-beat
+  // write before its last beat is accepted, and the ack must find the entry.
+  wire fwd_write_v = fwd_accept_i & fwd_first_lo & fwd_is_write & hash_dram_lo[0];
   wire rev_ack_v   = rev_accept_i & rev_last_lo & rev_is_write & hash_dram_lo[1];
 
   // Events of this cycle, in the original's application order.
@@ -282,7 +289,52 @@ module bp_me_l2_dirty_filter
         occupancy = occupancy + queue_v_r[i];
     end
 `ifdef BP_L2_FILTER_BACKPRESSURE
-  assign busy_o = sweep_r | ((occupancy + (lg_queue_lp+1)'(num_push_lp + 4)) > (lg_queue_lp+1)'(queue_els_p));
+  // Row admission: hold a write at the slice input unless its row can take it
+  // (its line already has an entry with pending headroom, or a free way is
+  // left after every write still queued for that row). A row fills only
+  // transiently: once the accepted writes complete, at most l2_assoc_p of its
+  // entries (lines dirty in the L2) remain, because a line the L2 writes back
+  // is cleared, so a held write always proceeds and no row turns sticky.
+  wire [lg_rows_lp-1:0] in_row = row_of(fwd_bank, fwd_line);
+  wire [tag_width_lp-1:0] in_tag = tag_of(fwd_line);
+  row_s in_row_data;
+  assign in_row_data = row_s'(mem[in_row]);
+  logic in_ok;
+  always_comb
+    begin
+      logic [lg_queue_lp:0] q_row, q_line;
+      logic [lg_queue_lp:0] free_ways;
+      logic found;
+      q_row = '0; q_line = '0; free_ways = '0; found = 1'b0;
+      for (int i = 0; i < queue_els_p; i++)
+        if (queue_v_r[i] & (queue_r[i].kind == e_ev_write) & (queue_r[i].row == in_row))
+          begin
+            q_row = q_row + 1'b1;
+            if (queue_r[i].tag == in_tag)
+              q_line = q_line + 1'b1;
+          end
+      in_ok = 1'b0;
+      for (int w = 0; w < ways_p; w++)
+        begin
+          if (!in_row_data[w].v) free_ways = free_ways + 1'b1;
+          if (in_row_data[w].v & (in_row_data[w].tag == in_tag))
+            begin
+              found = 1'b1;
+              if ((lg_queue_lp+pending_width_p+1)'(in_row_data[w].pending) + q_line
+                  < (lg_queue_lp+pending_width_p+1)'({pending_width_p{1'b1}}))
+                in_ok = 1'b1;
+            end
+        end
+      if (!found & (free_ways > q_row))
+        in_ok = 1'b1;
+    end
+`ifdef BP_L2_FILTER_NO_ADMIT
+  wire in_hold = 1'b0;  // simulation comparison: sticky rows instead of holding
+`else
+  wire in_hold = fwd_first_lo & fwd_is_write & hash_dram_lo[0] & ~in_ok;
+`endif
+  assign busy_o = sweep_r | in_hold
+                  | ((occupancy + (lg_queue_lp+1)'(num_push_lp + 4)) > (lg_queue_lp+1)'(queue_els_p));
 `else
   assign busy_o = 1'b0;
 `endif
@@ -365,11 +417,48 @@ module bp_me_l2_dirty_filter
     end
 
   // synopsys translate_off
+  longint n_wr = 0, n_ack = 0;
+  always_ff @(posedge clk_i)
+    if (~reset_i)
+      begin
+        n_wr <= n_wr + fwd_write_v;
+        n_ack <= n_ack + rev_ack_v;
+      end
+  final $display("L2DIRTY COUNTS writes=%0d acks=%0d", n_wr, n_ack);
+`ifdef BP_L2_FILTER_BACKPRESSURE
+  logic busy_q;
+  int hold_prints = 0;
+  always_ff @(posedge clk_i) busy_q <= in_hold;
+`endif
   always_ff @(negedge clk_i)
     if (~reset_i)
       begin
         if (pop & set_sticky)
-          $display("L2DIRTY sticky row=%0d t=%0t", head_ev.row, $time);
+          begin
+            $display("L2DIRTY sticky row=%0d tag=%0h t=%0t", head_ev.row, head_ev.tag, $time);
+            for (int w = 0; w < ways_p; w++)
+              $display("L2DIRTY   way%0d v=%0d dirty=%0d wb=%0d pending=%0d tag=%0h", w,
+                       rd_row[w].v, rd_row[w].dirty, rd_row[w].wb, rd_row[w].pending, rd_row[w].tag);
+          end
+`ifdef BP_L2_FILTER_BACKPRESSURE
+        if (in_hold & ~busy_q & (hold_prints < 40))
+          begin
+            hold_prints <= hold_prints + 1;
+            $display("L2DIRTY hold row=%0d tag=%0h t=%0t", in_row, in_tag, $time);
+          end
+`endif
+`ifdef BP_L2_FILTER_TRACE_TAG
+        // Every event of one line (simulation debug).
+        for (int p = 0; p < num_push_lp; p++)
+          if (push_v[p] & (push_ev[p].tag == tag_width_lp'(`BP_L2_FILTER_TRACE_TAG)))
+            $display("L2DIRTY trace push kind=%0d row=%0d t=%0t", push_ev[p].kind, push_ev[p].row, $time);
+        if (fwd_accept_i & (fwd_line[line_width_lp-1:lg_l2_sets_lp] == tag_width_lp'(`BP_L2_FILTER_TRACE_TAG)))
+          $display("L2DIRTY trace fwd beat type=%0d size=%0d last=%0d addr=%0h t=%0t",
+                   fwd_header_cast_i.msg_type, fwd_header_cast_i.size, fwd_last_lo, fwd_header_cast_i.addr, $time);
+        if (rev_accept_i & (rev_line[line_width_lp-1:lg_l2_sets_lp] == tag_width_lp'(`BP_L2_FILTER_TRACE_TAG)))
+          $display("L2DIRTY trace rev beat type=%0d size=%0d last=%0d addr=%0h t=%0t",
+                   rev_header_cast_i.msg_type, rev_header_cast_i.size, rev_last_lo, rev_header_cast_i.addr, $time);
+`endif
         if (push_v != '0 && overflow_r == 1'b0 && (queue_v_r == '1) && !pop)
           $display("L2DIRTY queue overflow t=%0t", $time);
       end
@@ -434,8 +523,8 @@ module bp_me_l2_dirty_filter_ref
   entry_s entry_r [l2_banks_p][l2_sets_p][ways_p];
   logic sticky_r [l2_banks_p][l2_sets_p];
 
-  // Last beat of each multi-beat message, so a message counts once.
-  logic fwd_last_lo, rev_last_lo;
+  // First and last beat of each multi-beat message, so a message counts once.
+  logic fwd_last_lo, fwd_first_lo, rev_last_lo;
   bp_me_stream_pump_control
    #(.bp_params_p(bp_params_p)
      ,.stream_mask_p(mem_fwd_stream_mask_gp)
@@ -446,7 +535,7 @@ module bp_me_l2_dirty_filter_ref
    fwd_pump
     (.clk_i(clk_i), .reset_i(reset_i)
      ,.header_i(fwd_header_i), .ack_i(fwd_accept_i)
-     ,.addr_o(), .first_o(), .critical_o(), .last_o(fwd_last_lo)
+     ,.addr_o(), .first_o(fwd_first_lo), .critical_o(), .last_o(fwd_last_lo)
      );
   bp_me_stream_pump_control
    #(.bp_params_p(bp_params_p)
@@ -516,7 +605,9 @@ module bp_me_l2_dirty_filter_ref
   wire [line_width_lp-1:0] rev_line = hash_daddr_lo[1][daddr_width_p-1:l2_block_offset_width_lp];
   wire [lg_l2_banks_lp-1:0] fwd_bank = (l2_banks_p > 1) ? hash_bank_lo[0] : '0;
   wire [lg_l2_banks_lp-1:0] rev_bank = (l2_banks_p > 1) ? hash_bank_lo[1] : '0;
-  wire fwd_write_v = fwd_accept_i & fwd_last_lo & fwd_is_write & hash_dram_lo[0];
+  // A write counts at its first beat: the slice may acknowledge a multi-beat
+  // write before its last beat is accepted, and the ack must find the entry.
+  wire fwd_write_v = fwd_accept_i & fwd_first_lo & fwd_is_write & hash_dram_lo[0];
   wire rev_ack_v   = rev_accept_i & rev_last_lo & rev_is_write & hash_dram_lo[1];
 
   // Updates apply in a fixed order within a cycle; each touches one set.
