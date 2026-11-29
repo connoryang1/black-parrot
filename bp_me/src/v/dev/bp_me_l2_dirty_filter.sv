@@ -39,7 +39,11 @@ module bp_me_l2_dirty_filter
    , parameter num_query_p = 1
    , parameter ways_p = l2_assoc_p + 4
    , parameter pending_width_p = 4
+`ifdef BP_L2_FILTER_BACKPRESSURE
+   , parameter queue_els_p = 16
+`else
    , parameter queue_els_p = 8
+`endif
    , localparam lg_l2_banks_lp = `BSG_SAFE_CLOG2(l2_banks_p)
    , localparam lg_l2_sets_lp = `BSG_SAFE_CLOG2(l2_sets_p)
    , localparam l2_block_offset_width_lp = `BSG_SAFE_CLOG2(l2_block_width_p/8)
@@ -61,6 +65,11 @@ module bp_me_l2_dirty_filter
    , input [l2_banks_p-1:0]                           dma_accept_i
    , input [num_query_p-1:0][paddr_width_p-1:0]       query_paddr_i
    , output logic [num_query_p-1:0]                   query_dirty_o
+   // Observability: [0] event-queue overflow (permanent), [7:1] sticky rows.
+   , output logic [7:0]                               status_o
+   // Backpressure: the slice holds new input while the event queue cannot
+   // absorb a worst-case burst, so events are never dropped.
+   , output logic                                     busy_o
    );
 
   `declare_bp_bedrock_if(paddr_width_p, lce_id_width_p, cce_id_width_p, did_width_p, lce_assoc_p);
@@ -178,6 +187,7 @@ module bp_me_l2_dirty_filter
   logic [lg_rows_lp-1:0] sweep_row_r;
   wire pop = queue_v_r[head_r] & ~sweep_r;
 
+
   // Distributed-RAM rows: one synchronous write, asynchronous reads.
   // Flat vector rows so Vivado maps the table to distributed RAM (a struct-
   // typed array was dissolved into ~10k flip-flops). One write port, three
@@ -238,6 +248,32 @@ module bp_me_l2_dirty_filter
       mem[sweep_row_r] <= '0;
     else if (pop)
       mem[head_ev.row] <= row_width_lp'(wr_row);
+
+  // Status and backpressure (see ports). With BP_L2_FILTER_BACKPRESSURE the
+  // slice stops accepting input while fewer than num_push_lp+4 slots are free
+  // (or during the reset sweep): a held write produces no write event, and the
+  // margin covers acknowledgements and DMA events already in flight.
+  logic [6:0] sticky_cnt;
+  always_comb
+    begin
+      sticky_cnt = '0;
+      for (int r = 0; r < rows_lp; r++)
+        if (sticky_cnt != '1)
+          sticky_cnt = sticky_cnt + sticky_r[r];
+    end
+  assign status_o = {sticky_cnt, overflow_r};
+  logic [lg_queue_lp:0] occupancy;
+  always_comb
+    begin
+      occupancy = '0;
+      for (int i = 0; i < queue_els_p; i++)
+        occupancy = occupancy + queue_v_r[i];
+    end
+`ifdef BP_L2_FILTER_BACKPRESSURE
+  assign busy_o = sweep_r | ((occupancy + (lg_queue_lp+1)'(num_push_lp + 4)) > (lg_queue_lp+1)'(queue_els_p));
+`else
+  assign busy_o = 1'b0;
+`endif
 
   // Queue bookkeeping. New events are written behind the existing ones.
   always_ff @(posedge clk_i)

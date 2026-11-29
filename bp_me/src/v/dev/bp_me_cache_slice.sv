@@ -56,6 +56,7 @@ module bp_me_cache_slice
 
    , input [dirty_query_els_p-1:0][paddr_width_p-1:0]    dirty_query_paddr_i
    , output logic [dirty_query_els_p-1:0]                dirty_query_o
+   , output logic [7:0]                                  dirty_status_o
    );
 
   `declare_bp_cfg_bus_s(vaddr_width_p, hio_width_p, core_id_width_p, cce_id_width_p, lce_id_width_p, did_width_p);
@@ -71,6 +72,9 @@ module bp_me_cache_slice
   bp_bedrock_mem_fwd_header_s mem_fwd_header_li;
   logic [bedrock_fill_width_p-1:0] mem_fwd_data_li;
   logic mem_fwd_v_li, mem_fwd_ready_and_lo;
+  // The dirty filter may hold new input (BP_L2_FILTER_BACKPRESSURE).
+  logic dirty_busy_lo, fifo_ready_lo;
+  assign mem_fwd_ready_and_o = fifo_ready_lo & ~dirty_busy_lo;
   bsg_fifo_1r1w_small
    #(.width_p($bits(bp_bedrock_mem_fwd_header_s)+bedrock_fill_width_p)
      // Buffer 1 full cache line to prevent writeback deadlock
@@ -81,8 +85,8 @@ module bp_me_cache_slice
      ,.reset_i(reset_i)
 
      ,.data_i({mem_fwd_data_i, mem_fwd_header_i})
-     ,.v_i(mem_fwd_v_i)
-     ,.ready_param_o(mem_fwd_ready_and_o)
+     ,.v_i(mem_fwd_v_i & ~dirty_busy_lo)
+     ,.ready_param_o(fifo_ready_lo)
 
      ,.data_o({mem_fwd_data_li, mem_fwd_header_li})
      ,.v_o(mem_fwd_v_li)
@@ -198,6 +202,8 @@ module bp_me_cache_slice
          ,.dma_accept_i(dma_pkt_v_o & dma_pkt_ready_and_i)
          ,.query_paddr_i(dirty_query_paddr_i)
          ,.query_dirty_o(dirty_query_o)
+         ,.status_o(dirty_status_o)
+         ,.busy_o(dirty_busy_lo)
          );
 `ifndef SYNTHESIS
       // Simulation cross-check: the queued filter must report dirty whenever
@@ -245,6 +251,8 @@ module bp_me_cache_slice
     begin : no_dirty
       // Without tracking, report every line as possibly dirty.
       assign dirty_query_o = '1;
+      assign dirty_status_o = '0;
+      assign dirty_busy_lo = 1'b0;
     end
 
 endmodule

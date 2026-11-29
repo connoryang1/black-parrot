@@ -577,8 +577,14 @@ module bp_be_csr
                         : '0;
         12'h805:  // Accepted cache-miss trace control/status
           // Miss counters [62:21] are readable in any mode; trace fields need access.
+          // Without the miss trace, [20:0] carry L2 dirty-filter status instead
+          // (bp_core_minimal) and are readable in any mode too.
           csr_data_lo = legacy_context_access_li ? miss_trace_status_i
+`ifdef BP_L2_FILTER_STATUS
+                                                 : miss_trace_status_i;
+`else
                                                  : (miss_trace_status_i & ~dword_width_gp'(21'h1fffff));
+`endif
         12'h806:  // Trace read selector - write-only, reads as 0
           csr_data_lo = '0;
         12'h807:  // Selected trace record

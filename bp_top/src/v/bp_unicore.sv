@@ -115,6 +115,7 @@ module bp_unicore
   // Per-processor-port dirty queries against the L2 slices (bypass only).
   logic [num_proc_lp-1:0][paddr_width_p-1:0] l2_dirty_query_paddr_li;
   logic [l2_slices_p-1:0][num_proc_lp-1:0] l2_dirty_slice_lo;
+  logic [l2_slices_p-1:0][7:0] l2_dirty_status_lo;
   logic [num_proc_lp-1:0] l2_dirty_query_li;
   always_comb
     begin
@@ -149,6 +150,25 @@ module bp_unicore
 
   bp_cfg_bus_s cfg_bus_lo;
   logic debug_irq_li, timer_irq_li, software_irq_li, m_external_irq_li, s_external_irq_li;
+  // Dirty-filter observability for CSR 0x805 [20:0]: [0] overflow (any slice),
+  // [7:1] sticky rows (slice 0), [20:8] free-running count of D-cache replay
+  // reads the filter sent through the L2 instead of the bypass.
+  logic [12:0] replay_denied_cnt_r;
+  wire replay_denied_v = fwd_dest[dcache_proc_id_lp].is_dcache_prefetch_denied
+    & proc_fwd_v_lo[dcache_proc_id_lp] & proc_fwd_ready_and_li[dcache_proc_id_lp];
+  always_ff @(posedge clk_i)
+    if (reset_i)
+      replay_denied_cnt_r <= '0;
+    else if (replay_denied_v)
+      replay_denied_cnt_r <= replay_denied_cnt_r + 1'b1;
+  logic overflow_any;
+  always_comb
+    begin
+      overflow_any = 1'b0;
+      for (int sl = 0; sl < l2_slices_p; sl++)
+        overflow_any |= l2_dirty_status_lo[sl][0];
+    end
+  wire [20:0] l2_filter_status_li = {replay_denied_cnt_r, l2_dirty_status_lo[0][7:1], overflow_any};
   // L2 demand fills for the miss counters: accepted DMA reads, any slice/bank.
   logic l2_miss_v_li;
   always_comb
@@ -166,6 +186,7 @@ module bp_unicore
    unicore_lite
     (.clk_i(clk_i)
      ,.l2_miss_v_i(l2_miss_v_li)
+     ,.l2_filter_status_i(l2_filter_status_li)
      ,.reset_i(reset_r)
      ,.cfg_bus_i(cfg_bus_lo)
 
@@ -228,6 +249,11 @@ module bp_unicore
         && (proc_fwd_header_lo[i].msg_type == e_bedrock_mem_rd)
         && ~is_local & ~is_io_fwd;
       wire is_l2s_fwd      = ~is_local & ~is_io_fwd & ~is_dcache_prefetch_fwd;
+      // A D-cache replay read that the dirty filter sent through the L2.
+      wire is_dcache_prefetch_denied = prefetch_bypass_p && (i == dcache_proc_id_lp)
+        && l2_dirty_query_li[i] && proc_fwd_header_lo[i].payload.prefetch
+        && (proc_fwd_header_lo[i].msg_type == e_bedrock_mem_rd)
+        && ~is_local & ~is_io_fwd;
       wire is_loopback_fwd = ~is_cfg_fwd & ~is_clint_fwd & ~is_io_fwd
         & ~is_l2s_fwd & ~is_dcache_prefetch_fwd;
 
@@ -428,6 +454,7 @@ module bp_unicore
 
          ,.dirty_query_paddr_i(l2_dirty_query_paddr_li)
          ,.dirty_query_o(l2_dirty_slice_lo[i])
+         ,.dirty_status_o(l2_dirty_status_lo[i])
          );
     end
 

@@ -157,6 +157,9 @@ module bp_core_minimal
    , output logic                                    icache_prefix_clear_v_o
    // One pulse per L2 demand fill (L2 DMA read accepted); counted for CSR 0x805.
    , input                                           l2_miss_v_i = 1'b0
+   // L2 dirty-filter status (bp_unicore), shown in CSR 0x805 [20:0] when the
+   // miss trace is absent.
+   , input logic [20:0]                              l2_filter_status_i = 21'b0
    );
 
   `declare_bp_core_if(vaddr_width_p, paddr_width_p, asid_width_p, branch_metadata_fwd_width_p);
@@ -222,7 +225,7 @@ module bp_core_minimal
         end
   end
   wire [dword_width_gp-1:0] miss_count_bits_li =
-    {1'b0, l2miss_cnt_r, dmiss_cnt_r, imiss_cnt_r, 21'b0};
+    {1'b0, l2miss_cnt_r, dmiss_cnt_r, imiss_cnt_r, (cache_miss_trace_p ? 21'b0 : l2_filter_status_i)};
 
   if (cache_miss_trace_p) begin : gen_cache_miss_trace
     bp_fe_icache_req_s icache_req_cast;
