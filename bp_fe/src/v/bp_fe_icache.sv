@@ -532,11 +532,25 @@ module bp_fe_icache
   logic [block_width_p-1:0] retained_data;
   logic [replay_buffer_slot_width_lp-1:0] replay_buffer_hit_slot_tv;
   logic [data_width_p-1:0] replay_buffer_data_tv;
+  // The buffer lookup (address compare and slot select) runs on the address
+  // entering TV and is registered with the TV stage, so TV only reads the
+  // selected entry; the compare was on the routed fetch-data critical path.
+  // A registered hit is dropped if its slot is rewritten or the buffer is
+  // invalidated before use (see rb_early below); a dropped hit is an ordinary
+  // cache lookup/miss, so this only loses buffer hits, never returns stale
+  // data. BP_ICACHE_RB_LATE_HIT restores the same-cycle lookup.
+`ifdef BP_ICACHE_RB_LATE_HIT
+  wire [paddr_width_p-1:0] rb_cmp_paddr = paddr_tv_r;
+`else
+  wire [paddr_width_p-1:0] rb_cmp_paddr = paddr_tv_n;
+`endif
+  logic rb_cmp_hit;
+  logic [replay_buffer_slot_width_lp-1:0] rb_cmp_slot;
   wire [replay_buffer_bank_width_lp-1:0] replay_buffer_hit_bank_tv
-    = replay_buffer_bank(paddr_tv_r[paddr_width_p-1:block_offset_width_lp]);
+    = replay_buffer_bank(rb_cmp_paddr[paddr_width_p-1:block_offset_width_lp]);
   always_comb begin
-    legacy_replay_buffer_hit_tv = 1'b0;
-    replay_buffer_hit_slot_tv = '0;
+    rb_cmp_hit = 1'b0;
+    rb_cmp_slot = '0;
     if (replay_buffer_banked_lp) begin
       for (int way = replay_buffer_bank_ways_lp-1; way >= 0; way--) begin
         automatic logic [replay_buffer_slot_width_lp-1:0] slot
@@ -545,9 +559,9 @@ module bp_fe_icache
         if (replay_buffer_alloc_r[slot]
             & (&replay_buffer_beat_v_r[slot])
             & (replay_buffer_addr_r[slot]
-               == paddr_tv_r[paddr_width_p-1:block_offset_width_lp])) begin
-          legacy_replay_buffer_hit_tv = 1'b1;
-          replay_buffer_hit_slot_tv = slot;
+               == rb_cmp_paddr[paddr_width_p-1:block_offset_width_lp])) begin
+          rb_cmp_hit = 1'b1;
+          rb_cmp_slot = slot;
         end
       end
     end else begin
@@ -555,12 +569,22 @@ module bp_fe_icache
         if (replay_buffer_p & ~replay_buffer_bram_p & replay_buffer_alloc_r[i]
             & (&replay_buffer_beat_v_r[i])
             & (replay_buffer_addr_r[i]
-               == paddr_tv_r[paddr_width_p-1:block_offset_width_lp])) begin
-          legacy_replay_buffer_hit_tv = 1'b1;
-          replay_buffer_hit_slot_tv = replay_buffer_slot_width_lp'(i);
+               == rb_cmp_paddr[paddr_width_p-1:block_offset_width_lp])) begin
+          rb_cmp_hit = 1'b1;
+          rb_cmp_slot = replay_buffer_slot_width_lp'(i);
         end
     end
-    legacy_replay_buffer_hit_tv &= v_tv_r & decode_tv_r.fetch_op & ~spec_tv_r
+  end
+  logic rb_hit_raw_tv;
+`ifdef BP_ICACHE_RB_LATE_HIT
+  assign rb_hit_raw_tv = rb_cmp_hit;
+  assign replay_buffer_hit_slot_tv = rb_cmp_slot;
+`else
+  logic rb_early_hit_r;
+  assign rb_hit_raw_tv = rb_early_hit_r;  // registered below, after the write decode
+`endif
+  always_comb begin
+    legacy_replay_buffer_hit_tv = rb_hit_raw_tv & v_tv_r & decode_tv_r.fetch_op & ~spec_tv_r
       & ~uncached_tv_r & ~cache_hit_v_tv;
   end
   wire [replay_buffer_bank_width_lp-1:0] replay_buffer_query_bank
@@ -1068,6 +1092,25 @@ module bp_fe_icache
     end
   end
 
+`ifndef BP_ICACHE_RB_LATE_HIT
+  // Registered buffer lookup for TV (see rb_cmp_paddr). The compare saw the
+  // buffer state before this cycle's write, so a write to the matched slot (or
+  // an invalidation) in the latching cycle or while TV holds drops the hit.
+  logic [replay_buffer_slot_width_lp-1:0] rb_early_slot_r;
+  wire rb_slot_hazard = replay_buffer_inval
+    | (replay_buffer_write & (replay_buffer_write_slot == rb_early_slot_r));
+  wire rb_slot_hazard_n = replay_buffer_inval
+    | (replay_buffer_write & (replay_buffer_write_slot == rb_cmp_slot));
+  always_ff @(posedge clk_i)
+    if (reset_i)
+      begin rb_early_hit_r <= 1'b0; rb_early_slot_r <= '0; end
+    else if (tv_we | critical_recv)
+      begin rb_early_hit_r <= rb_cmp_hit & ~rb_slot_hazard_n; rb_early_slot_r <= rb_cmp_slot; end
+    else if (rb_slot_hazard)
+      rb_early_hit_r <= 1'b0;
+  assign replay_buffer_hit_slot_tv = rb_early_slot_r;
+`endif
+
   wire [block_size_in_fill_lp-1:0] retention_next_beats
     = (!replay_buffer_write_match | replay_buffer_pkt_first_r)
       ? replay_buffer_pkt_r.fill_index
@@ -1417,6 +1460,16 @@ module bp_fe_icache
   logic [15:0] replay_protect_quiet_r;
   wire [assoc_p-1:0] replay_protect_hit_vec = (is_ready & v_tv_r & decode_tv_r.fetch_op) ? hit_v_tv_r : '0;
   wire [sindex_width_lp-1:0] replay_protect_hit_idx = paddr_tv_r[block_offset_width_lp+:sindex_width_lp];
+  // The hit qualification depends on the whole FE fetch path (is_ready), so the
+  // clear is applied one cycle late from registers; this keeps the FE path off
+  // the replay_protect_r enables (it was the routed critical path). A late clear
+  // only delays losing protection by a cycle; protection is a replacement hint.
+  logic [assoc_p-1:0] replay_protect_hit_vec_r;
+  logic [sindex_width_lp-1:0] replay_protect_hit_idx_r;
+  always_ff @(posedge clk_i) begin
+    replay_protect_hit_vec_r <= reset_i ? '0 : replay_protect_hit_vec;
+    replay_protect_hit_idx_r <= replay_protect_hit_idx;
+  end
   wire replay_protect_install = tag_mem_slow_write & is_ready
     & (tag_mem_pkt_cast_i.opcode == e_cache_tag_mem_set_tag);
   wire replay_protect_new_burst = replay_protect_install
@@ -1435,8 +1488,8 @@ module bp_fe_icache
         : (&replay_protect_quiet_r ? replay_protect_quiet_r : replay_protect_quiet_r + 1'b1);
       if (replay_protect_new_burst)
         for (int s = 0; s < sets_p; s++) replay_protect_r[s] <= '0;
-      if (|replay_protect_hit_vec)
-        replay_protect_r[replay_protect_hit_idx] <= replay_protect_r[replay_protect_hit_idx] & ~replay_protect_hit_vec;
+      if (|replay_protect_hit_vec_r)
+        replay_protect_r[replay_protect_hit_idx_r] <= replay_protect_r[replay_protect_hit_idx_r] & ~replay_protect_hit_vec_r;
       if (tag_mem_slow_write) begin
         if (tag_mem_pkt_cast_i.opcode inside {e_cache_tag_mem_set_clear, e_cache_tag_mem_set_inval})
           replay_protect_r[tag_mem_pkt_cast_i.index] <= '0;
