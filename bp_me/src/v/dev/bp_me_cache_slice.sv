@@ -194,6 +194,7 @@ module bp_me_cache_slice
         (.clk_i(clk_i)
          ,.reset_i(reset_i)
          ,.fwd_header_i(mem_fwd_header_i)
+         ,.fwd_v_i(mem_fwd_v_i)
          ,.fwd_accept_i(mem_fwd_v_i & mem_fwd_ready_and_o)
          ,.rev_header_i(mem_rev_header_o)
          ,.rev_accept_i(mem_rev_v_o & mem_rev_ready_and_i)

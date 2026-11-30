@@ -62,6 +62,7 @@ module bp_me_l2_dirty_filter
   (input                                              clk_i
    , input                                            reset_i
    , input [mem_fwd_header_width_lp-1:0]              fwd_header_i
+   , input                                            fwd_v_i
    , input                                            fwd_accept_i
    , input [mem_rev_header_width_lp-1:0]              rev_header_i
    , input                                            rev_accept_i
@@ -328,11 +329,30 @@ module bp_me_l2_dirty_filter
       if (!found & (free_ways > q_row))
         in_ok = 1'b1;
     end
-`ifdef BP_L2_FILTER_NO_ADMIT
-  wire in_hold = 1'b0;  // simulation comparison: sticky rows instead of holding
+  // Forward-progress guard: a write held for 2^hold_bits_lp - 1 cycles is
+  // admitted anyway and its row turns sticky (the pre-admission behavior),
+  // so an entry that never clears (a leak the argument above does not cover)
+  // costs replay speed in one row instead of freezing the slice input. Writes
+  // to a row that is already sticky are never held.
+`ifdef BP_L2_FILTER_HOLD_BITS
+  localparam hold_bits_lp = `BP_L2_FILTER_HOLD_BITS;  // simulation stress only
 `else
-  wire in_hold = fwd_first_lo & fwd_is_write & hash_dram_lo[0] & ~in_ok;
+  localparam hold_bits_lp = 12;
 `endif
+  logic [hold_bits_lp-1:0] hold_cnt_r;
+  wire hold_escape = &hold_cnt_r;
+`ifdef BP_L2_FILTER_NO_ADMIT
+  wire in_hold_raw = 1'b0;  // simulation comparison: sticky rows instead of holding
+`else
+  wire in_hold_raw = fwd_v_i & fwd_first_lo & fwd_is_write & hash_dram_lo[0] & ~in_ok
+                     & ~sticky_r[in_row];
+`endif
+  wire in_hold = in_hold_raw & ~hold_escape;
+  always_ff @(posedge clk_i)
+    if (reset_i | ~in_hold_raw)
+      hold_cnt_r <= '0;
+    else if (~hold_escape)
+      hold_cnt_r <= hold_cnt_r + 1'b1;
   assign busy_o = sweep_r | in_hold
                   | ((occupancy + (lg_queue_lp+1)'(num_push_lp + 4)) > (lg_queue_lp+1)'(queue_els_p));
 `else
@@ -446,6 +466,8 @@ module bp_me_l2_dirty_filter
             hold_prints <= hold_prints + 1;
             $display("L2DIRTY hold row=%0d tag=%0h t=%0t", in_row, in_tag, $time);
           end
+        if (in_hold_raw & hold_escape & fwd_accept_i)
+          $display("L2DIRTY escape row=%0d tag=%0h t=%0t", in_row, in_tag, $time);
 `endif
 `ifdef BP_L2_FILTER_TRACE_TAG
         // Every event of one line (simulation debug).
