@@ -42,6 +42,12 @@ module bp_unicore_lite
 `else
    , parameter int unsigned icache_pf_els_p = 4
 `endif
+`ifdef BP_IPREFIX_ENTRIES
+   // Shared kernel code table entries (256 or 512; must match bp_be_csr).
+   , parameter int unsigned iprefix_entries_p = `BP_IPREFIX_ENTRIES
+`else
+   , parameter int unsigned iprefix_entries_p = 256
+`endif
 `ifdef BP_DREPLAY_ENTRIES
    // Per-task D replay footprint length (lines per slot).
    , parameter int unsigned dreplay_entries_p = `BP_DREPLAY_ENTRIES
@@ -119,10 +125,10 @@ module bp_unicore_lite
   logic icache_prefix_entry_v_lo, icache_prefix_count_v_lo;
   logic icache_prefix_trigger_v_lo, icache_prefix_clear_v_lo;
   logic icache_prefix_trigger_range_v_lo;
-  logic [7:0] icache_prefix_entry_index_lo;
-  logic [7:0] icache_prefix_trigger_start_lo;
-  logic [8:0] icache_prefix_count_lo;
-  logic [8:0] icache_prefix_trigger_count_lo;
+  logic [8:0] icache_prefix_entry_index_lo;
+  logic [8:0] icache_prefix_trigger_start_lo;
+  logic [9:0] icache_prefix_count_lo;
+  logic [9:0] icache_prefix_trigger_count_lo;
   logic [paddr_width_p-1:0] icache_prefix_entry_paddr_lo;
 
   bp_fe_icache_tag_mem_pkt_s icache_tag_mem_pkt_li;
@@ -462,7 +468,7 @@ module bp_unicore_lite
      );
 
   bp_icache_replay_ctrl
-   #(.paddr_width_p(paddr_width_p))
+   #(.paddr_width_p(paddr_width_p), .els_p(iprefix_entries_p))
    icache_replay_ctrl
     (.clk_i(posedge_clk)
      ,.reset_i(reset_i)
@@ -470,18 +476,18 @@ module bp_unicore_lite
      ,.direct_paddr_i(icache_replay_paddr_lo)
      ,.direct_ready_o(icache_replay_direct_ready_lo)
      ,.entry_write_v_i(icache_prefix_entry_v_lo)
-     ,.entry_write_index_i(icache_prefix_entry_index_lo)
+     ,.entry_write_index_i(icache_prefix_entry_index_lo[0+:$clog2(iprefix_entries_p)])
      ,.entry_write_paddr_i(icache_prefix_entry_paddr_lo)
      ,.count_write_v_i(icache_prefix_count_v_lo)
-     ,.count_i(icache_prefix_count_lo)
+     ,.count_i(icache_prefix_count_lo[0+:$clog2(iprefix_entries_p+1)])
      ,.clear_counters_i(icache_prefix_clear_v_lo)
      ,.trigger_v_i(icache_prefix_trigger_v_lo
                    | dcache_replay_follow_trigger_lo)
      ,.trigger_range_v_i(icache_prefix_trigger_v_lo
                          & ~dcache_replay_follow_trigger_lo
                          & icache_prefix_trigger_range_v_lo)
-     ,.trigger_start_i(icache_prefix_trigger_start_lo)
-     ,.trigger_count_i(icache_prefix_trigger_count_lo)
+     ,.trigger_start_i(icache_prefix_trigger_start_lo[0+:$clog2(iprefix_entries_p)])
+     ,.trigger_count_i(icache_prefix_trigger_count_lo[0+:$clog2(iprefix_entries_p+1)])
      ,.resident_query_v_o(icache_replay_query_v_lo)
      ,.resident_query_paddr_o(icache_replay_query_paddr_lo)
      ,.resident_i(icache_replay_query_hit_li)

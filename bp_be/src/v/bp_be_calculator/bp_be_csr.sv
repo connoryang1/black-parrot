@@ -119,14 +119,14 @@ module bp_be_csr
    , output logic [1:0]                      icache_retention_mode_o
    , input [dword_width_gp-1:0]              icache_prefix_status_i
    , output logic                            icache_prefix_entry_v_o
-   , output logic [7:0]                      icache_prefix_entry_index_o
+   , output logic [8:0]                      icache_prefix_entry_index_o
    , output logic [paddr_width_p-1:0]        icache_prefix_entry_paddr_o
    , output logic                            icache_prefix_count_v_o
-   , output logic [8:0]                      icache_prefix_count_o
+   , output logic [9:0]                      icache_prefix_count_o
    , output logic                            icache_prefix_trigger_v_o
    , output logic                            icache_prefix_trigger_range_v_o
-   , output logic [7:0]                      icache_prefix_trigger_start_o
-   , output logic [8:0]                      icache_prefix_trigger_count_o
+   , output logic [8:0]                      icache_prefix_trigger_start_o
+   , output logic [9:0]                      icache_prefix_trigger_count_o
    , output logic                            icache_prefix_clear_v_o
 
    // Supervisor physical data preview. The address becomes visible only
@@ -1113,11 +1113,21 @@ module bp_be_csr
   // choose among preauthorized entries but cannot inject physical addresses.
   assign icache_prefix_entry_v_o = csr_w_v_li & (csr_addr_li == 12'h7c1)
                                     & is_m_mode;
-  assign icache_prefix_entry_index_o = csr_data_li[63:56];
+  // Shared kernel code table size (BP_IPREFIX_ENTRIES, default 256). The
+  // entry index sits at the top of the 7c1 payload, the count at the bottom
+  // of 7c2; a 256-entry build keeps the original bit positions.
+`ifdef BP_IPREFIX_ENTRIES
+  localparam int ipx_els_lp = `BP_IPREFIX_ENTRIES;
+`else
+  localparam int ipx_els_lp = 256;
+`endif
+  localparam int ipx_idx_w_lp = $clog2(ipx_els_lp);
+  localparam int ipx_cnt_w_lp = $clog2(ipx_els_lp+1);
+  assign icache_prefix_entry_index_o = 9'(csr_data_li[63-:ipx_idx_w_lp]);
   assign icache_prefix_entry_paddr_o = csr_data_li[0+:paddr_width_p];
   assign icache_prefix_count_v_o = csr_w_v_li & (csr_addr_li == 12'h7c2)
                                     & is_m_mode;
-  assign icache_prefix_count_o = csr_data_li[8:0];
+  assign icache_prefix_count_o = 10'(csr_data_li[0+:ipx_cnt_w_lp]);
   assign icache_prefix_clear_v_o = icache_prefix_count_v_o
                                     & csr_data_li[dword_width_gp-1];
   // 0x5c1 is global cache state, deliberately absent from context snapshots.
@@ -1133,8 +1143,8 @@ module bp_be_csr
   assign icache_prefix_trigger_v_o = csr_w_v_li & (csr_addr_li == 12'h5c0)
                                       & (is_s_mode | is_m_mode);
   assign icache_prefix_trigger_range_v_o = csr_data_li[63];
-  assign icache_prefix_trigger_start_o = csr_data_li[7:0];
-  assign icache_prefix_trigger_count_o = csr_data_li[16:8];
+  assign icache_prefix_trigger_start_o = 9'(csr_data_li[0+:ipx_idx_w_lp]);
+  assign icache_prefix_trigger_count_o = 10'(csr_data_li[ipx_idx_w_lp+:ipx_cnt_w_lp]);
 
   // The generic decoder rejects U-mode access to this supervisor-custom CSR.
   // Repeat privilege and physical-width checks before the advisory address

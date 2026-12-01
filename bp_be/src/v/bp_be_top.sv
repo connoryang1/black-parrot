@@ -112,14 +112,14 @@ module bp_be_top
    , output logic [1:0]                      icache_retention_mode_o
    , input [dword_width_gp-1:0]                      icache_prefix_status_i
    , output logic                                    icache_prefix_entry_v_o
-   , output logic [7:0]                              icache_prefix_entry_index_o
+   , output logic [8:0]                              icache_prefix_entry_index_o
    , output logic [paddr_width_p-1:0]                icache_prefix_entry_paddr_o
    , output logic                                    icache_prefix_count_v_o
-   , output logic [8:0]                              icache_prefix_count_o
+   , output logic [9:0]                              icache_prefix_count_o
    , output logic                                    icache_prefix_trigger_v_o
    , output logic                                    icache_prefix_trigger_range_v_o
-   , output logic [7:0]                              icache_prefix_trigger_start_o
-   , output logic [8:0]                              icache_prefix_trigger_count_o
+   , output logic [8:0]                              icache_prefix_trigger_start_o
+   , output logic [9:0]                              icache_prefix_trigger_count_o
    , output logic                                    icache_prefix_clear_v_o
    , input                                           physical_preview_idle_i
    , output logic                                    physical_preview_v_o

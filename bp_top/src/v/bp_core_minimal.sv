@@ -146,14 +146,14 @@ module bp_core_minimal
    , output logic [paddr_width_p-1:0]                icache_replay_paddr_o
    , input [dword_width_gp-1:0]                      icache_prefix_status_i
    , output logic                                    icache_prefix_entry_v_o
-   , output logic [7:0]                              icache_prefix_entry_index_o
+   , output logic [8:0]                              icache_prefix_entry_index_o
    , output logic [paddr_width_p-1:0]                icache_prefix_entry_paddr_o
    , output logic                                    icache_prefix_count_v_o
-   , output logic [8:0]                              icache_prefix_count_o
+   , output logic [9:0]                              icache_prefix_count_o
    , output logic                                    icache_prefix_trigger_v_o
    , output logic                                    icache_prefix_trigger_range_v_o
-   , output logic [7:0]                              icache_prefix_trigger_start_o
-   , output logic [8:0]                              icache_prefix_trigger_count_o
+   , output logic [8:0]                              icache_prefix_trigger_start_o
+   , output logic [9:0]                              icache_prefix_trigger_count_o
    , output logic                                    icache_prefix_clear_v_o
    // One pulse per L2 demand fill (L2 DMA read accepted); counted for CSR 0x805.
    , input                                           l2_miss_v_i = 1'b0
