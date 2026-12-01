@@ -371,6 +371,19 @@ module bp_be_top
     && (ctx_npc_write_virtual_context_id_lo < num_contexts_p)
     && (ctx_npc_write_rebind_lo
         || !virtual_context_csr_valid_r[ctx_npc_write_virtual_context_id_lo]);
+  // BP_ZP_LEAN with one context: no instruction can launch a hardware
+  // context switch (ctxtsw/context cache/RPC paths need a second context),
+  // so the CSR snapshot store and integer context memory (distributed RAM,
+  // ~1.3k LUTs on the xc7z020) are never written or read. Tie them off.
+`ifdef BP_ZP_LEAN
+  localparam bit no_ctx_store_lp = (num_contexts_p == 1) && (num_threads_p == 1);
+`else
+  localparam bit no_ctx_store_lp = 1'b0;
+`endif
+  if (no_ctx_store_lp) begin : no_csr_snapshot
+    assign virtual_context_csr_valid_r = '0;
+    assign virtual_context_csr_read_data_lo = '0;
+  end else begin : csr_snapshot
   bp_be_csr_snapshot_store_production
    #(.contexts_p(num_contexts_p)
      ,.width_p(csr_context_width_lp)
@@ -386,6 +399,7 @@ module bp_be_top
      ,.valid_o(virtual_context_csr_valid_r)
      ,.read_valid_o()
      ,.read_data_o(virtual_context_csr_read_data_lo));
+  end
   // First NPC seeding clones the caller's CSR image. A resident target never
   // takes the context-cache install path, so initialize its inactive physical
   // bank at that same committed seed. Existing contexts keep their own CSRs
@@ -471,6 +485,12 @@ module bp_be_top
   assign context_mem_int_r_context_id_li = context_cache_target_virtual_context_id_r;
   assign context_mem_int_r_line_index_li = context_mem_int_restore_issue_line_r;
 
+  if (no_ctx_store_lp) begin : no_int_context_mem
+    assign context_mem_int_r_v_lo = 1'b0;
+    assign context_mem_int_r_context_id_lo = '0;
+    assign context_mem_int_r_line_index_lo = '0;
+    assign context_mem_int_r_data_lo = '0;
+  end else begin : int_context
   bp_be_context_mem
    #(.context_count_p(num_contexts_p)
      ,.context_id_width_p(context_id_width_p)
@@ -496,6 +516,7 @@ module bp_be_top
      ,.r_line_index_o(context_mem_int_r_line_index_lo)
      ,.r_data_o(context_mem_int_r_data_lo)
      );
+  end
   assign context_cache_bulk_swap_v_li = 1'b0;
   assign context_cache_bulk_swap_w_mask_li = '0;
   assign context_cache_bulk_swap_w_data_li = '0;
