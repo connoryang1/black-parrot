@@ -618,6 +618,8 @@ module bp_uce
   wire prefetch_response_header = prefetch_p & fsm_rev_v_li
     & fsm_rev_header_li.payload.prefetch
     & (fsm_rev_header_li.msg_type == e_bedrock_mem_rd);
+  // A replay reply with no valid, issued slot (see the drain below).
+  wire prefetch_response_orphan = prefetch_response_header & ~prefetch_response;
   assign prefetch_response = prefetch_response_header & prefetch_response_id_v
     & (prefetch_response_id_v
        ? prefetch_valid_r[prefetch_response_slot]
@@ -1751,6 +1753,14 @@ module bp_uce
       // become idle: a busy-at-first-beat decision drops the entire packet.
       if (prefetch_install_state_r == e_pf_drop)
         prefetch_response_yumi = prefetch_response;
+      // A replay reply that matches no valid, issued slot has no owner and is
+      // never consumed by any branch above. Left at the head of the shared
+      // reverse stream it blocks every later reply, including an ordinary
+      // miss waiting in e_read_wait (board freezes on 12-lane images r20/r21:
+      // I-UCE in e_read_wait, fsm_rev_v with payload.prefetch set, ready low,
+      // HP0 idle). Replay data is advisory, so drain and drop it.
+      if (prefetch_response_orphan)
+        prefetch_response_yumi = 1'b1;
 
       // Ordinary requests remain held throughout installation. Once victim
       // selection is complete, new detached hints may allocate alongside
@@ -2379,6 +2389,13 @@ module bp_uce
   always_ff @(negedge clk_i)
     assert(reset_i !== '0 || (writeback_p == 1) || !(state_r inside {e_uc_writeback_evict, e_writeback_evict, e_uc_writeback_write_req, e_writeback_read_wait, e_writeback_write_req}))
       else $error("writethrough cache should not be in writeback states");
+  // synopsys translate_on
+
+  // synopsys translate_off
+  always_ff @(posedge clk_i)
+    if (~reset_i & prefetch_response_orphan & fsm_rev_new_li)
+      $display("UCE_ORPHAN lce=%0d id=%0d valid=%b sent=%b addr=%h t=%0t", lce_id_i,
+               prefetch_response_id, prefetch_valid_r, prefetch_sent_r, fsm_rev_header_li.addr, $time);
   // synopsys translate_on
 
 endmodule
