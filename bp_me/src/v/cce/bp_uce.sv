@@ -429,6 +429,7 @@ module bp_uce
     ,e_retained_lookup
     ,e_retained_wait
     ,e_retained_fill
+    ,e_imerge_done
   } state_n, state_r;
 
   wire is_reset           = (state_r == e_reset);
@@ -890,6 +891,31 @@ module bp_uce
     ? prefetch_complete_same_line_demand : cache_req_v_r;
   wire prefetch_install_drop_unsafe = ~replay_hold_on_demand_lp
     & ~prefetch_install_safe_to_wait;
+  // BP_REPLAY_IMERGE (demand-priority caches, i.e. the I-cache): a demand
+  // miss whose line is already sent or complete in a live replay slot no
+  // longer cancels that slot and refetches from memory. The demand stays held
+  // at the boundary (as every duplicate is), the installer is allowed to run
+  // under it, and when that slot publishes the line the demand is accepted
+  // and completed without a refill (e_imerge_done): the frontend refetches and
+  // hits. A late replay line then costs its remaining latency, not a full
+  // second round trip. A slot that drops instead of publishing leaves the
+  // demand to refill normally. Queued (unsent) slots keep the old behavior.
+`ifdef BP_REPLAY_IMERGE
+  localparam bit imerge_lp = prefetch_demand_priority_p & prefetch_full_line_p & ~prefetch_side_buffer_p;
+`else
+  localparam bit imerge_lp = 1'b0;
+`endif
+  logic imerge_wait;
+  always_comb begin
+    imerge_wait = 1'b0;
+    for (int i = 0; i < prefetch_els_p; i++)
+      imerge_wait |= prefetch_valid_r[i] & ~prefetch_cancel_r[i]
+        & (prefetch_sent_r[i] | prefetch_complete_r[i])
+        & (prefetch_addr_r[i][paddr_width_p-1:prefetch_match_offset_width_lp]
+           == cache_req_cast_i.addr[paddr_width_p-1:prefetch_match_offset_width_lp]);
+    imerge_wait &= imerge_lp & cache_req_v_i & (miss_load_v_li | miss_store_v_li);
+  end
+  wire demand_prio = prefetch_demand_priority_p & cache_req_v_i & ~imerge_wait;
   wire prefetch_install_available = prefetch_install_safe_to_wait
     & (is_ready | is_backoff)
     & ~cache_req_v_r & ~cache_req_metadata_v_r & ~cache_req_metadata_v_i
@@ -897,7 +923,7 @@ module bp_uce
     // Do not acquire the installer in the same cycle that demand priority
     // allows an architectural request to enter the UCE. Otherwise both become
     // resident at the following edge and each waits for the other to retire.
-    & ~(prefetch_demand_priority_p & cache_req_v_i);
+    & ~demand_prio;
   wire prefetch_install_acquire = prefetch_install_begin & prefetch_install_available;
   // BP_REPLAY_CHAIN: when a publication completes and another replay line is
   // already complete, start it at once under the still-held lock: the cache
@@ -949,7 +975,7 @@ module bp_uce
   // demand priority. No clear is delayed and the common yumi path is unchanged.
   assign retained_maintenance_o = retained_buffer_p & retained_maintenance_v_li
     & is_ready & cache_req_ready_lo & ~cache_req_v_r
-    & ~(prefetch_install_owned & ~(prefetch_demand_priority_p & cache_req_v_i));
+    & ~(prefetch_install_owned & ~demand_prio);
   wire prefetch_install_retire
     = (prefetch_install_state_r == e_pf_drop)
       | (prefetch_side_buffer_p
@@ -960,6 +986,23 @@ module bp_uce
          & (retained_buffer_p
             ? (retained_insert_owned_r & retained_insert_pf_r & retained_insert_done_i)
             : (tag_mem_pkt_v_o & tag_mem_pkt_yumi_i & stat_mem_pkt_yumi_i)));
+  // BP_REPLAY_IMERGE: remember that the held demand's line was published.
+  wire imerge_publish = imerge_lp & (prefetch_install_state_r == e_pf_publish)
+    & prefetch_install_retire & cache_req_v_i & (miss_load_v_li | miss_store_v_li)
+    & (prefetch_addr_r[prefetch_install_slot_r][paddr_width_p-1:block_offset_width_lp]
+       == cache_req_cast_i.addr[paddr_width_p-1:block_offset_width_lp]);
+  logic imerge_done_r;
+  logic [paddr_width_p-1:block_offset_width_lp] imerge_line_r;
+  wire imerge_hit = imerge_done_r & (miss_load_v_li | miss_store_v_li)
+    & (imerge_line_r == cache_req_cast_i.addr[paddr_width_p-1:block_offset_width_lp]);
+  always_ff @(posedge clk_i)
+    if (reset_i | ~imerge_lp)
+      imerge_done_r <= 1'b0;
+    else if (imerge_publish) begin
+      imerge_done_r <= 1'b1;
+      imerge_line_r <= cache_req_cast_i.addr[paddr_width_p-1:block_offset_width_lp];
+    end else if (~cache_req_v_i | cache_req_yumi_o | ~imerge_hit | inval_v_li)
+      imerge_done_r <= 1'b0;
   wire prefetch_install_packet = prefetch_response
     & (prefetch_response_slot == prefetch_install_slot_r);
   wire prefetch_install_full = prefetch_complete_r[prefetch_install_slot_r];
@@ -1365,6 +1408,8 @@ module bp_uce
                                 : (retained_buffer_p & retained_enable_i & miss_load_v_li & ~retained_clear)
                                   ? e_retained_lookup : e_send_critical
                       : cache_req_v_i ? e_backoff : state_r;
+            if (cache_req_yumi_o & ~prefetch_v_li & imerge_hit)
+              state_n = e_imerge_done;
             end
           end
 
@@ -1448,6 +1493,16 @@ module bp_uce
             state_n = cache_req_metadata.dirty ? e_writeback_write_req : e_ready;
           end
         end
+
+        e_imerge_done:
+          // The replay slot published this line while the demand was held.
+          // Complete the miss without a refill once its metadata is resident.
+          if (cache_req_metadata_v) begin
+            cache_req_critical_o = 1'b1;
+            cache_req_last_o = 1'b1;
+            cache_req_done = 1'b1;
+            state_n = e_ready;
+          end
 
         e_send_critical:
           if (miss_v_r)
@@ -1767,7 +1822,7 @@ module bp_uce
       // background fill writes; their metadata read naturally arbitrates with
       // publication through the D-cache SRAM handshakes.
       if (prefetch_install_owned
-          & ~(prefetch_demand_priority_p & cache_req_v_i)) begin
+          & ~demand_prio) begin
         if (prefetch_install_lock | ~prefetch_v_li)
           cache_req_yumi_o = 1'b0;
         cache_req_critical_o = 1'b0;
@@ -1879,7 +1934,7 @@ module bp_uce
           & (prefetch_install_state_r inside {e_pf_drain,e_pf_read_tag,e_pf_check_tag,
                 e_pf_read_stat,e_pf_check_stat,e_pf_invalidate,e_pf_fill,e_pf_publish})) begin
         prefetch_install_state_r <= e_pf_drop;
-      end else if (prefetch_demand_priority_p & cache_req_v_i
+      end else if (demand_prio
           & (prefetch_install_state_r != e_pf_idle)
           // Once the first advisory-buffer beat is visible, finish the
           // four-beat line atomically. Aborting here would strand a partial
@@ -2208,7 +2263,7 @@ module bp_uce
       // then refills the line itself. A slot already owned by the installer
       // is dropped by the installer's own demand-priority path.
       if (prefetch_demand_priority_p & (miss_load_v_li | miss_store_v_li)
-          & prefetch_duplicate_v) begin
+          & prefetch_duplicate_v & ~imerge_wait) begin
         for (int i = 0; i < prefetch_els_p; i++) begin
           if (prefetch_valid_r[i] & ~prefetch_cancel_r[i]
               & (prefetch_addr_r[i][paddr_width_p-1:prefetch_match_offset_width_lp]
@@ -2266,7 +2321,7 @@ module bp_uce
   logic retained_borrow_v_r;
   logic [block_width_p-1:0] retained_borrow_snapshot_r;
   wire retained_borrow_fill_selected = (state_r == e_retained_fill)
-    & ~(prefetch_install_owned & ~(prefetch_demand_priority_p & cache_req_v_i));
+    & ~(prefetch_install_owned & ~demand_prio);
   always_ff @(posedge clk_i) begin
     if (reset_i || !retained_buffer_p)
       retained_borrow_v_r <= 1'b0;
@@ -2320,7 +2375,7 @@ module bp_uce
       assert (prefetch_complete_r[prefetch_complete_slot])
         else $error("UCE prefetch installation selected an incomplete fill buffer");
     if (prefetch_install_owned) begin
-      assert ((prefetch_demand_priority_p & cache_req_v_i)
+      assert (demand_prio
               || ((!cache_req_yumi_o || (prefetch_v_li & ~prefetch_install_lock))
               && (!prefetch_install_lock || (!fsm_fwd_v_lo && !prefetch_issue))
               && !cache_req_critical_o && !cache_req_last_o && state_n == state_r))
@@ -2396,6 +2451,23 @@ module bp_uce
     if (~reset_i & prefetch_response_orphan & fsm_rev_new_li)
       $display("UCE_ORPHAN lce=%0d id=%0d valid=%b sent=%b addr=%h t=%0t", lce_id_i,
                prefetch_response_id, prefetch_valid_r, prefetch_sent_r, fsm_rev_header_li.addr, $time);
+
+  // Sizing a demand/replay merge: a demand miss that finds its line in a
+  // live replay slot is counted by that slot's progress (queued = not yet
+  // sent, inflight = sent but not returned, arrived = data complete, not
+  // installed). With demand priority all three cases refetch from memory.
+  logic dup_seen_r;
+  always_ff @(posedge clk_i) begin
+    dup_seen_r <= (miss_load_v_li | miss_store_v_li) & prefetch_duplicate_v;
+    if ((miss_load_v_li | miss_store_v_li) & prefetch_duplicate_v & ~dup_seen_r)
+      for (int i = 0; i < prefetch_els_p; i++)
+        if (prefetch_valid_r[i] & ~prefetch_cancel_r[i]
+            & (prefetch_addr_r[i][paddr_width_p-1:prefetch_match_offset_width_lp]
+               == cache_req_cast_i.addr[paddr_width_p-1:prefetch_match_offset_width_lp]))
+          $display("UCE_DUP lce=%0d kind=%s addr=%h t=%0t", lce_id_i,
+                   prefetch_complete_r[i] ? "arrived" : prefetch_sent_r[i] ? "inflight" : "queued",
+                   cache_req_cast_i.addr, $time);
+  end
   // synopsys translate_on
 
 endmodule
