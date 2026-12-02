@@ -137,6 +137,7 @@ module bp_core_minimal
    , input                                           m_external_irq_i
    , input                                           s_external_irq_i
 
+   , output logic [rv64_priv_width_gp-1:0]           fetch_priv_o
    , input                                           icache_replay_query_v_i
    , input [paddr_width_p-1:0]                       icache_replay_query_paddr_i
    , output logic                                    icache_replay_query_hit_o
@@ -362,6 +363,7 @@ module bp_core_minimal
      ,.retention_cmd_v_i(icache_retention_cmd_v)
      ,.retention_mode_i(icache_retention_mode)
      ,.retention_status_o(icache_retention_status)
+     ,.fetch_priv_o(fetch_priv_o)
      ,.replay_query_v_i(icache_replay_query_v_i)
      ,.replay_query_paddr_i(icache_replay_query_paddr_i)
      ,.replay_query_hit_o(icache_replay_query_hit_o)

@@ -156,6 +156,168 @@ module bp_unicore_lite
   logic dcache_replay_accepted_li;
   logic dcache_replay_follow_trigger_lo;
   logic [paddr_width_p-1:0] dcache_replay_paddr_lo;
+
+  // Hardware-recorded replay footprints (BP_REPLAY_HWREC). Software keeps
+  // only the trigger points (CSR 0x9c3 with a per-context slot tag, CSR 0x5c0
+  // for the shared kernel-code table); the recorder fills the same replay
+  // tables the kernel used to program, from the core's own demand misses.
+  //  - D slot s learns once, on its third trigger: the window records every
+  //    D-cache demand miss line, in order, until the next D trigger or until
+  //    the slot is full, then publishes the count. A software config write
+  //    with count 0 re-arms learning for that slot.
+  //  - The I table learns once, at the first I trigger that follows a user-
+  //    mode run of at least hwrec_urun_lp cycles (a syscall after a resumed
+  //    task's turn), counting from the third such trigger. It records only
+  //    non-user instruction misses and closes at the first I trigger after
+  //    two D triggers (one full syscall -> switch -> next-syscall cycle) or
+  //    when the table is full. A count-0 write re-arms it.
+  localparam int hwrec_learn_at_lp = 2;
+`ifdef BP_REPLAY_HWREC_URUN
+  // 0 makes every I trigger eligible (bare-metal tests run without U mode).
+  localparam int hwrec_urun_lp = `BP_REPLAY_HWREC_URUN;
+`else
+  localparam int hwrec_urun_lp = 8191;
+`endif
+  localparam int hwrec_d_idx_w_lp = $clog2(dreplay_entries_p);
+  localparam int hwrec_d_cnt_w_lp = $clog2(dreplay_entries_p+1);
+  localparam int hwrec_i_idx_w_lp = $clog2(iprefix_entries_p);
+  localparam int hwrec_i_cnt_w_lp = $clog2(iprefix_entries_p+1);
+  logic [rv64_priv_width_gp-1:0] fetch_priv_lo;
+  logic hwrec_d_entry_v, hwrec_d_config_v, sw_dconfig_v;
+  logic [1:0] hwrec_d_slot;
+  logic [hwrec_d_idx_w_lp-1:0] hwrec_d_index;
+  logic [hwrec_d_cnt_w_lp-1:0] hwrec_d_count;
+  logic hwrec_i_entry_v, hwrec_i_count_v;
+  logic [hwrec_i_idx_w_lp-1:0] hwrec_i_index;
+  logic [hwrec_i_cnt_w_lp-1:0] hwrec_i_count;
+  logic [paddr_width_p-1:0] hwrec_d_paddr, hwrec_i_paddr;
+`ifdef BP_REPLAY_HWREC
+  localparam int line_lsb_lp = $clog2(dcache_block_width_p/8);
+  localparam int iline_lsb_lp = $clog2(icache_block_width_p/8);
+  wire d_trig = dcache_replay_trigger_v_lo;
+  wire [1:0] d_tslot = dcache_replay_payload_lo[1:0];
+  wire i_trig = icache_prefix_trigger_v_lo | dcache_replay_follow_trigger_lo;
+  wire d_miss = dcache_req_v_lo & dcache_req_yumi_li
+    & ((dcache_req_lo.msg_type == e_miss_load) | (dcache_req_lo.msg_type == e_miss_store));
+  wire i_miss = icache_req_v_lo & icache_req_yumi_li
+    & (icache_req_lo.msg_type == e_miss_load) & (fetch_priv_lo != 2'b00);
+  wire [paddr_width_p-line_lsb_lp-1:0] d_line = dcache_req_lo.addr[paddr_width_p-1:line_lsb_lp];
+  wire [paddr_width_p-iline_lsb_lp-1:0] i_line = icache_req_lo.addr[paddr_width_p-1:iline_lsb_lp];
+
+  logic [3:0][1:0] d_trig_cnt_r;
+  logic d_rec_v_r;
+  logic [1:0] d_rec_slot_r;
+  logic [hwrec_d_cnt_w_lp-1:0] d_rec_idx_r;
+  logic [paddr_width_p-line_lsb_lp-1:0] d_last_r;
+  wire d_full = d_rec_v_r & (d_rec_idx_r == hwrec_d_cnt_w_lp'(dreplay_entries_p));
+  wire d_close = d_rec_v_r & (d_trig | d_full);
+  wire d_open = d_trig & (d_trig_cnt_r[d_tslot] == 2'(hwrec_learn_at_lp));
+  wire d_rec = d_rec_v_r & ~d_close & d_miss & (d_line != d_last_r);
+  wire d_relearn = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63]
+    & (dcache_replay_payload_lo[7:2] == '0)
+    & (dcache_replay_payload_lo[36:32] == '0);
+
+  logic [1:0] i_trig_cnt_r, i_dseen_r;
+  logic i_rec_v_r;
+  logic [hwrec_i_cnt_w_lp-1:0] i_rec_idx_r;
+  logic [paddr_width_p-iline_lsb_lp-1:0] i_last_r;
+  logic [12:0] urun_r;
+  logic long_urun_r;
+  wire i_full = i_rec_v_r & (i_rec_idx_r == hwrec_i_cnt_w_lp'(iprefix_entries_p));
+  wire i_close = i_rec_v_r & ((i_trig & (i_dseen_r == 2'd2)) | i_full);
+  wire i_eligible = i_trig & ~i_rec_v_r & (long_urun_r | (hwrec_urun_lp == 0));
+  wire i_open = i_eligible & (i_trig_cnt_r == 2'(hwrec_learn_at_lp));
+  wire i_rec = i_rec_v_r & ~i_close & i_miss & (i_line != i_last_r);
+  wire i_relearn = icache_prefix_count_v_lo & ~icache_prefix_clear_v_lo
+    & (icache_prefix_count_lo == '0);
+
+  assign hwrec_d_entry_v = d_rec;
+  assign hwrec_d_slot = d_rec_slot_r;
+  assign hwrec_d_index = d_rec_idx_r[0+:hwrec_d_idx_w_lp];
+  assign hwrec_d_paddr = {d_line, line_lsb_lp'(0)};
+  assign hwrec_d_config_v = d_close;
+  assign hwrec_d_count = d_rec_idx_r;
+  assign hwrec_i_entry_v = i_rec;
+  assign hwrec_i_index = i_rec_idx_r[0+:hwrec_i_idx_w_lp];
+  assign hwrec_i_paddr = {i_line, iline_lsb_lp'(0)};
+  assign hwrec_i_count_v = i_close;
+  assign hwrec_i_count = i_rec_idx_r;
+
+  always_ff @(posedge posedge_clk)
+    if (reset_i) begin
+      d_trig_cnt_r <= '0;
+      d_rec_v_r <= 1'b0;
+      d_rec_slot_r <= '0;
+      d_rec_idx_r <= '0;
+      d_last_r <= '0;
+      i_trig_cnt_r <= '0;
+      i_dseen_r <= '0;
+      i_rec_v_r <= 1'b0;
+      i_rec_idx_r <= '0;
+      i_last_r <= '0;
+      urun_r <= '0;
+      long_urun_r <= 1'b0;
+    end else begin
+      // D: a closing trigger may open the next window in the same cycle.
+      if (d_close)
+        d_rec_v_r <= 1'b0;
+      if (d_open) begin
+        d_rec_v_r <= 1'b1;
+        d_rec_slot_r <= d_tslot;
+        d_rec_idx_r <= '0;
+        d_last_r <= '1;
+      end else if (d_rec) begin
+        d_rec_idx_r <= d_rec_idx_r + 1'b1;
+        d_last_r <= d_line;
+      end
+      if (d_relearn)
+        d_trig_cnt_r[dcache_replay_payload_lo[1:0]] <= '0;
+      else if (d_trig & (d_trig_cnt_r[d_tslot] != 2'(hwrec_learn_at_lp+1)))
+        d_trig_cnt_r[d_tslot] <= d_trig_cnt_r[d_tslot] + 1'b1;
+
+      // I: user-run length is latched at the first non-user fetch.
+      if (fetch_priv_lo == 2'b00) begin
+        if (~&urun_r) urun_r <= urun_r + 1'b1;
+      end else if (urun_r != '0) begin
+        long_urun_r <= (urun_r >= 13'(hwrec_urun_lp));
+        urun_r <= '0;
+      end
+      if (i_close)
+        i_rec_v_r <= 1'b0;
+      if (i_open) begin
+        i_rec_v_r <= 1'b1;
+        i_rec_idx_r <= '0;
+        i_dseen_r <= '0;
+        i_last_r <= '1;
+      end else begin
+        if (i_rec) begin
+          i_rec_idx_r <= i_rec_idx_r + 1'b1;
+          i_last_r <= i_line;
+        end
+        if (i_rec_v_r & d_trig & (i_dseen_r != 2'd2))
+          i_dseen_r <= i_dseen_r + 1'b1;
+      end
+      if (i_relearn)
+        i_trig_cnt_r <= '0;
+      else if (i_eligible & (i_trig_cnt_r != 2'(hwrec_learn_at_lp+1)))
+        i_trig_cnt_r <= i_trig_cnt_r + 1'b1;
+    end
+  // A counter-clear write (bit 63) must not overwrite a learned slot.
+  assign sw_dconfig_v = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63];
+`else
+  assign sw_dconfig_v = dcache_replay_config_v_lo;
+  assign hwrec_d_entry_v = 1'b0;
+  assign hwrec_d_slot = '0;
+  assign hwrec_d_index = '0;
+  assign hwrec_d_paddr = '0;
+  assign hwrec_d_config_v = 1'b0;
+  assign hwrec_d_count = '0;
+  assign hwrec_i_entry_v = 1'b0;
+  assign hwrec_i_index = '0;
+  assign hwrec_i_paddr = '0;
+  assign hwrec_i_count_v = 1'b0;
+  assign hwrec_i_count = '0;
+`endif
   logic dcache_replay_core_yumi_lo, dcache_replay_core_accepted_lo;
   logic [`BSG_WIDTH(dcache_prefetch_els_p+1)-1:0]
     dcache_prefetch_outstanding_count_lo, dcache_prefetch_complete_count_lo;
@@ -448,6 +610,7 @@ module bp_unicore_lite
      ,.software_irq_i(software_irq_i)
      ,.m_external_irq_i(m_external_irq_i)
      ,.s_external_irq_i(s_external_irq_i)
+     ,.fetch_priv_o(fetch_priv_lo)
      ,.icache_replay_query_v_i(icache_replay_query_v_lo)
      ,.icache_replay_query_paddr_i(icache_replay_query_paddr_lo)
      ,.icache_replay_query_hit_o(icache_replay_query_hit_li)
@@ -475,11 +638,11 @@ module bp_unicore_lite
      ,.direct_v_i(icache_replay_v_lo)
      ,.direct_paddr_i(icache_replay_paddr_lo)
      ,.direct_ready_o(icache_replay_direct_ready_lo)
-     ,.entry_write_v_i(icache_prefix_entry_v_lo)
-     ,.entry_write_index_i(icache_prefix_entry_index_lo[0+:$clog2(iprefix_entries_p)])
-     ,.entry_write_paddr_i(icache_prefix_entry_paddr_lo)
-     ,.count_write_v_i(icache_prefix_count_v_lo)
-     ,.count_i(icache_prefix_count_lo[0+:$clog2(iprefix_entries_p+1)])
+     ,.entry_write_v_i(icache_prefix_entry_v_lo | hwrec_i_entry_v)
+     ,.entry_write_index_i(hwrec_i_entry_v ? hwrec_i_index : icache_prefix_entry_index_lo[0+:$clog2(iprefix_entries_p)])
+     ,.entry_write_paddr_i(hwrec_i_entry_v ? hwrec_i_paddr : icache_prefix_entry_paddr_lo)
+     ,.count_write_v_i(icache_prefix_count_v_lo | hwrec_i_count_v)
+     ,.count_i(hwrec_i_count_v ? hwrec_i_count : icache_prefix_count_lo[0+:$clog2(iprefix_entries_p+1)])
      ,.clear_counters_i(icache_prefix_clear_v_lo)
      ,.trigger_v_i(icache_prefix_trigger_v_lo
                    | dcache_replay_follow_trigger_lo)
@@ -622,15 +785,15 @@ module bp_unicore_lite
    dcache_replay_ctrl
     (.clk_i(posedge_clk)
      ,.reset_i(reset_i)
-     ,.entry_write_v_i(dcache_replay_entry_v_lo)
-     ,.entry_write_slot_i(dcache_replay_payload_lo[46:45])
-     ,.entry_write_index_i(dreplay_index_wide[0+:dreplay_index_w_lp])
-     ,.entry_write_paddr_i(dcache_replay_payload_lo[0+:paddr_width_p])
-     ,.config_write_v_i(dcache_replay_config_v_lo)
-     ,.config_write_slot_i(dcache_replay_payload_lo[1:0])
-     ,.config_write_count_i(dreplay_count_wide[0+:dreplay_count_w_lp])
-     ,.config_write_delay_i(dcache_replay_payload_lo[23:8])
-     ,.config_write_gap_i(dcache_replay_payload_lo[31:24])
+     ,.entry_write_v_i(dcache_replay_entry_v_lo | hwrec_d_entry_v)
+     ,.entry_write_slot_i(hwrec_d_entry_v ? hwrec_d_slot : dcache_replay_payload_lo[46:45])
+     ,.entry_write_index_i(hwrec_d_entry_v ? hwrec_d_index : dreplay_index_wide[0+:dreplay_index_w_lp])
+     ,.entry_write_paddr_i(hwrec_d_entry_v ? hwrec_d_paddr : dcache_replay_payload_lo[0+:paddr_width_p])
+     ,.config_write_v_i(sw_dconfig_v | hwrec_d_config_v)
+     ,.config_write_slot_i(hwrec_d_config_v ? hwrec_d_slot : dcache_replay_payload_lo[1:0])
+     ,.config_write_count_i(hwrec_d_config_v ? hwrec_d_count : dreplay_count_wide[0+:dreplay_count_w_lp])
+     ,.config_write_delay_i(hwrec_d_config_v ? 16'd0 : dcache_replay_payload_lo[23:8])
+     ,.config_write_gap_i(hwrec_d_config_v ? 8'd0 : dcache_replay_payload_lo[31:24])
      ,.trigger_v_i(dcache_replay_trigger_v_lo)
      ,.trigger_slot_i(dcache_replay_payload_lo[1:0])
      ,.trigger_follow_i(dcache_replay_payload_lo[2])

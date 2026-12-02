@@ -98,6 +98,9 @@ module bp_fe_top
    , input                                            stat_mem_pkt_v_i
    , output logic                                     stat_mem_pkt_yumi_o
    , output logic [icache_stat_info_width_lp-1:0]     stat_mem_o
+
+   // Fetch privilege, for the hardware replay recorder's kernel-code filter.
+   , output logic [rv64_priv_width_gp-1:0]           fetch_priv_o
    );
 
   `declare_bp_core_if(vaddr_width_p, paddr_width_p, asid_width_p, branch_metadata_fwd_width_p);
@@ -567,5 +570,7 @@ module bp_fe_top
         assembled_v_lo, assembled_pc_lo, assembled_instr_lo, assembled_partial_lo, assembled_yumi_li);
   end
 `endif
+
+  assign fetch_priv_o = shadow_priv_r;
 
 endmodule
