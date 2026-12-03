@@ -248,7 +248,12 @@ module bp_unicore_lite
   // returning to user mode), so later kernel activity in the partner's turn
   // (timer ticks, faults) stays out; an I trigger also closes (bare metal).
   wire i_close = i_rec_v_r & (((i_trig | (fetch_priv_lo == 2'b00)) & (i_dseen_r == 2'd2)) | i_full);
-  wire i_eligible = i_trig & ~i_rec_v_r & (long_urun_r | (hwrec_urun_lp == 0));
+  // Only the explicit 0x5c0 trigger (the FUTEX_WAKE syscall entry) counts and
+  // opens learning. The D-follow trigger in try_to_wake_up() is equally
+  // eligible (the thrash run before it was long), and a window opened there
+  // misses the whole syscall -> futex_wake path: board-r30-k63b and
+  // board-r31-k63/b learned 304-313 lines and kept ~84 I misses per wake.
+  wire i_eligible = icache_prefix_trigger_v_lo & ~i_rec_v_r & (long_urun_r | (hwrec_urun_lp == 0));
   wire i_open = i_eligible & (i_trig_cnt_r == 4'(hwrec_i_learn_at_lp));
   wire i_rec = i_rec_v_r & ~i_close & i_miss & (i_line != i_last_r);
   wire i_relearn = icache_prefix_count_v_lo & ~icache_prefix_clear_v_lo
