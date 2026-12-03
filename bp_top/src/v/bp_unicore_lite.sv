@@ -209,11 +209,22 @@ module bp_unicore_lite
   logic [1:0] d_rec_slot_r;
   logic [hwrec_d_cnt_w_lp-1:0] d_rec_idx_r;
   logic [paddr_width_p-line_lsb_lp-1:0] d_last_r;
-  wire d_full = d_rec_v_r & (d_rec_idx_r == hwrec_d_cnt_w_lp'(dreplay_entries_p));
+  // Per-slot learning cap: a config write with bit 62 set (bit 63 clear)
+  // stores its count field as the slot's recording limit (0 = the whole slot)
+  // without touching the slot's table or replay count. Software gives only a
+  // size (e.g. the registered footprint length), never addresses, so a turn
+  // whose hot data is followed by streaming data does not fill the slot with
+  // the stream.
+  logic [3:0][hwrec_d_cnt_w_lp-1:0] d_cap_r;
+  wire d_cap_v = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63] & dcache_replay_payload_lo[62];
+  wire [10:0] d_cap_wide = {dcache_replay_payload_lo[36:32], dcache_replay_payload_lo[7:2]};
+  wire [hwrec_d_cnt_w_lp-1:0] d_lim = (d_cap_r[d_rec_slot_r] == '0)
+    ? hwrec_d_cnt_w_lp'(dreplay_entries_p) : d_cap_r[d_rec_slot_r];
+  wire d_full = d_rec_v_r & (d_rec_idx_r == d_lim);
   wire d_close = d_rec_v_r & (d_trig | d_full);
   wire d_open = d_trig & (d_trig_cnt_r[d_tslot] == 2'(hwrec_learn_at_lp));
   wire d_rec = d_rec_v_r & ~d_close & d_miss & (d_line != d_last_r);
-  wire d_relearn = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63]
+  wire d_relearn = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63] & ~dcache_replay_payload_lo[62]
     & (dcache_replay_payload_lo[7:2] == '0)
     & (dcache_replay_payload_lo[36:32] == '0);
 
@@ -249,6 +260,7 @@ module bp_unicore_lite
   always_ff @(posedge posedge_clk)
     if (reset_i) begin
       d_trig_cnt_r <= '0;
+      d_cap_r <= '0;
       d_rec_v_r <= 1'b0;
       d_rec_slot_r <= '0;
       d_rec_idx_r <= '0;
@@ -273,6 +285,9 @@ module bp_unicore_lite
         d_rec_idx_r <= d_rec_idx_r + 1'b1;
         d_last_r <= d_line;
       end
+      if (d_cap_v)
+        d_cap_r[dcache_replay_payload_lo[1:0]] <= (d_cap_wide > 11'(dreplay_entries_p))
+          ? hwrec_d_cnt_w_lp'(dreplay_entries_p) : d_cap_wide[0+:hwrec_d_cnt_w_lp];
       if (d_relearn)
         d_trig_cnt_r[dcache_replay_payload_lo[1:0]] <= '0;
       else if (d_trig & (d_trig_cnt_r[d_tslot] != 2'(hwrec_learn_at_lp+1)))
@@ -306,7 +321,7 @@ module bp_unicore_lite
         i_trig_cnt_r <= i_trig_cnt_r + 1'b1;
     end
   // A counter-clear write (bit 63) must not overwrite a learned slot.
-  assign sw_dconfig_v = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63];
+  assign sw_dconfig_v = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63] & ~dcache_replay_payload_lo[62];
 `else
   assign sw_dconfig_v = dcache_replay_config_v_lo;
   assign hwrec_d_entry_v = 1'b0;
