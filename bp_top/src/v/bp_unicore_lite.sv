@@ -238,6 +238,14 @@ module bp_unicore_lite
 
   logic [3:0] i_trig_cnt_r;
   logic [1:0] i_dseen_r;
+  // Append learning: one window cannot be trusted to see the whole path
+  // (board r29-r31: 304-313-line tables missing ~70 wake-path lines on some
+  // boots, 386 on others). After the first window publishes, the next
+  // hwrec_i_append_lp eligible windows run with the table replaying and
+  // append only the lines that still miss, keeping whatever fits.
+  localparam int hwrec_i_append_lp = 3;
+  logic [1:0] i_app_left_r;
+  logic i_app_r;
   logic i_rec_v_r;
   logic [hwrec_i_cnt_w_lp-1:0] i_rec_idx_r;
   logic [paddr_width_p-iline_lsb_lp-1:0] i_last_r;
@@ -250,6 +258,7 @@ module bp_unicore_lite
   wire i_close = i_rec_v_r & (((i_trig | (fetch_priv_lo == 2'b00)) & (i_dseen_r == 2'd2)) | i_full);
   wire i_eligible = i_trig & ~i_rec_v_r & (long_urun_r | (hwrec_urun_lp == 0));
   wire i_open = i_eligible & (i_trig_cnt_r == 4'(hwrec_i_learn_at_lp));
+  wire i_open_app = i_eligible & ~i_open & (i_app_left_r != '0);
   wire i_rec = i_rec_v_r & ~i_close & i_miss & (i_line != i_last_r);
   wire i_relearn = icache_prefix_count_v_lo & ~icache_prefix_clear_v_lo
     & (icache_prefix_count_lo == '0);
@@ -266,7 +275,7 @@ module bp_unicore_lite
   assign hwrec_i_count_v = i_close;
   // An overflowing window (the trap path ran into unrelated kernel work) is
   // discarded: the table count stays 0 and the next eligible trigger relearns.
-  assign hwrec_i_count = i_full ? '0 : i_rec_idx_r;
+  assign hwrec_i_count = (i_full & ~i_app_r) ? '0 : i_rec_idx_r;
 
   always_ff @(posedge posedge_clk)
     if (reset_i) begin
@@ -281,6 +290,8 @@ module bp_unicore_lite
       i_rec_v_r <= 1'b0;
       i_rec_idx_r <= '0;
       i_last_r <= '0;
+      i_app_left_r <= '0;
+      i_app_r <= 1'b0;
       urun_r <= '0;
       long_urun_r <= 1'b0;
     end else begin
@@ -311,11 +322,25 @@ module bp_unicore_lite
         long_urun_r <= (urun_r >= 13'(hwrec_urun_lp));
         urun_r <= '0;
       end
-      if (i_close)
+      if (i_close) begin
         i_rec_v_r <= 1'b0;
+        // a first window that published starts the append windows; an
+        // overflowing one is discarded and relearns (below)
+        if (~i_app_r & ~i_full)
+          i_app_left_r <= 2'(hwrec_i_append_lp);
+        else if (i_app_r & i_full)
+          i_app_left_r <= '0;
+      end
       if (i_open) begin
         i_rec_v_r <= 1'b1;
+        i_app_r <= 1'b0;
         i_rec_idx_r <= '0;
+        i_dseen_r <= '0;
+        i_last_r <= '1;
+      end else if (i_open_app) begin
+        i_rec_v_r <= 1'b1;
+        i_app_r <= 1'b1;
+        i_app_left_r <= i_app_left_r - 1'b1;
         i_dseen_r <= '0;
         i_last_r <= '1;
       end else begin
@@ -326,8 +351,10 @@ module bp_unicore_lite
         if (i_rec_v_r & d_trig & (i_dseen_r != 2'd2))
           i_dseen_r <= i_dseen_r + 1'b1;
       end
-      if (i_relearn)
+      if (i_relearn) begin
         i_trig_cnt_r <= '0;
+        i_app_left_r <= '0;
+      end
       else if (i_full)
         i_trig_cnt_r <= 4'(hwrec_i_learn_at_lp);
       else if (i_eligible & (i_trig_cnt_r != 4'(hwrec_i_learn_at_lp+1)))

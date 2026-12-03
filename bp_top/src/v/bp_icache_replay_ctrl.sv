@@ -89,7 +89,9 @@ module bp_icache_replay_ctrl
                      ,read_pending_r, entry_valid_r, busy_r, replay_ready_i};
 
   always_ff @(posedge clk_i) begin
-    if (entry_write_v_i & ~busy_r)
+    // Entries past the range being replayed may be written while it runs
+    // (hardware append learning records residual misses during a replay).
+    if (entry_write_v_i & (~busy_r | ({1'b0, entry_write_index_i} >= fetch_end_r)))
       prefix_mem[entry_write_index_i] <= entry_write_paddr_i;
 
     if (reset_i) begin
@@ -107,7 +109,9 @@ module bp_icache_replay_ctrl
       dropped_trigger_count_r <= '0;
       resident_drop_count_r <= '0;
     end else begin
-      if (count_write_v_i & ~busy_r)
+      // fetch_end_r is latched at the trigger, so a count write (an append
+      // publishing a longer table) is safe during a replay.
+      if (count_write_v_i)
         count_r <= count_i;
 
       if (clear_counters_i) begin
