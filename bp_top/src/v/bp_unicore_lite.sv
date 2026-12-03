@@ -167,11 +167,19 @@ module bp_unicore_lite
   //    with count 0 re-arms learning for that slot.
   //  - The I table learns once, at the first I trigger that follows a user-
   //    mode run of at least hwrec_urun_lp cycles (a syscall after a resumed
-  //    task's turn), counting from the third such trigger. It records only
+  //    task's turn), counting from the (hwrec_i_learn_at_lp+1)th such trigger
+  //    (default 15th: past the first rounds' page faults and cold paths,
+  //    which made a 3rd-trigger window miss the steady wake path on
+  //    board-r30-k63b). It records only
   //    non-user instruction misses and closes at the first I trigger after
   //    two D triggers, or at the first user fetch after them (one syscall ->
   //    switch -> return-to-user cycle), or when the table is full. A count-0 write re-arms it.
   localparam int hwrec_learn_at_lp = 2;
+`ifdef BP_REPLAY_HWREC_ILEARN
+  localparam int hwrec_i_learn_at_lp = `BP_REPLAY_HWREC_ILEARN;
+`else
+  localparam int hwrec_i_learn_at_lp = 14;
+`endif
 `ifdef BP_REPLAY_HWREC_URUN
   // 0 makes every I trigger eligible (bare-metal tests run without U mode).
   localparam int hwrec_urun_lp = `BP_REPLAY_HWREC_URUN;
@@ -228,7 +236,8 @@ module bp_unicore_lite
     & (dcache_replay_payload_lo[7:2] == '0)
     & (dcache_replay_payload_lo[36:32] == '0);
 
-  logic [1:0] i_trig_cnt_r, i_dseen_r;
+  logic [3:0] i_trig_cnt_r;
+  logic [1:0] i_dseen_r;
   logic i_rec_v_r;
   logic [hwrec_i_cnt_w_lp-1:0] i_rec_idx_r;
   logic [paddr_width_p-iline_lsb_lp-1:0] i_last_r;
@@ -240,7 +249,7 @@ module bp_unicore_lite
   // (timer ticks, faults) stays out; an I trigger also closes (bare metal).
   wire i_close = i_rec_v_r & (((i_trig | (fetch_priv_lo == 2'b00)) & (i_dseen_r == 2'd2)) | i_full);
   wire i_eligible = i_trig & ~i_rec_v_r & (long_urun_r | (hwrec_urun_lp == 0));
-  wire i_open = i_eligible & (i_trig_cnt_r == 2'(hwrec_learn_at_lp));
+  wire i_open = i_eligible & (i_trig_cnt_r == 4'(hwrec_i_learn_at_lp));
   wire i_rec = i_rec_v_r & ~i_close & i_miss & (i_line != i_last_r);
   wire i_relearn = icache_prefix_count_v_lo & ~icache_prefix_clear_v_lo
     & (icache_prefix_count_lo == '0);
@@ -320,8 +329,8 @@ module bp_unicore_lite
       if (i_relearn)
         i_trig_cnt_r <= '0;
       else if (i_full)
-        i_trig_cnt_r <= 2'(hwrec_learn_at_lp);
-      else if (i_eligible & (i_trig_cnt_r != 2'(hwrec_learn_at_lp+1)))
+        i_trig_cnt_r <= 4'(hwrec_i_learn_at_lp);
+      else if (i_eligible & (i_trig_cnt_r != 4'(hwrec_i_learn_at_lp+1)))
         i_trig_cnt_r <= i_trig_cnt_r + 1'b1;
     end
   // A counter-clear write (bit 63) must not overwrite a learned slot.
