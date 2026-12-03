@@ -169,8 +169,8 @@ module bp_unicore_lite
   //    mode run of at least hwrec_urun_lp cycles (a syscall after a resumed
   //    task's turn), counting from the third such trigger. It records only
   //    non-user instruction misses and closes at the first I trigger after
-  //    two D triggers (one full syscall -> switch -> next-syscall cycle) or
-  //    when the table is full. A count-0 write re-arms it.
+  //    two D triggers, or at the first user fetch after them (one syscall ->
+  //    switch -> return-to-user cycle), or when the table is full. A count-0 write re-arms it.
   localparam int hwrec_learn_at_lp = 2;
 `ifdef BP_REPLAY_HWREC_URUN
   // 0 makes every I trigger eligible (bare-metal tests run without U mode).
@@ -224,7 +224,10 @@ module bp_unicore_lite
   logic [12:0] urun_r;
   logic long_urun_r;
   wire i_full = i_rec_v_r & (i_rec_idx_r == hwrec_i_cnt_w_lp'(iprefix_entries_p));
-  wire i_close = i_rec_v_r & ((i_trig & (i_dseen_r == 2'd2)) | i_full);
+  // Close at the first user fetch after two D triggers (the woken partner
+  // returning to user mode), so later kernel activity in the partner's turn
+  // (timer ticks, faults) stays out; an I trigger also closes (bare metal).
+  wire i_close = i_rec_v_r & (((i_trig | (fetch_priv_lo == 2'b00)) & (i_dseen_r == 2'd2)) | i_full);
   wire i_eligible = i_trig & ~i_rec_v_r & (long_urun_r | (hwrec_urun_lp == 0));
   wire i_open = i_eligible & (i_trig_cnt_r == 2'(hwrec_learn_at_lp));
   wire i_rec = i_rec_v_r & ~i_close & i_miss & (i_line != i_last_r);
