@@ -255,7 +255,9 @@ module bp_unicore_lite
   assign hwrec_i_index = i_rec_idx_r[0+:hwrec_i_idx_w_lp];
   assign hwrec_i_paddr = {i_line, iline_lsb_lp'(0)};
   assign hwrec_i_count_v = i_close;
-  assign hwrec_i_count = i_rec_idx_r;
+  // An overflowing window (the trap path ran into unrelated kernel work) is
+  // discarded: the table count stays 0 and the next eligible trigger relearns.
+  assign hwrec_i_count = i_full ? '0 : i_rec_idx_r;
 
   always_ff @(posedge posedge_clk)
     if (reset_i) begin
@@ -317,6 +319,8 @@ module bp_unicore_lite
       end
       if (i_relearn)
         i_trig_cnt_r <= '0;
+      else if (i_full)
+        i_trig_cnt_r <= 2'(hwrec_learn_at_lp);
       else if (i_eligible & (i_trig_cnt_r != 2'(hwrec_learn_at_lp+1)))
         i_trig_cnt_r <= i_trig_cnt_r + 1'b1;
     end
