@@ -270,7 +270,7 @@ module bp_unicore_lite
   wire [ifilt_w_lp-1:0] ifilt_idx = i_line[0+:ifilt_w_lp] ^ i_line[ifilt_w_lp+:ifilt_w_lp];
   // Applied to append windows only, so a collision never drops a line of the
   // first window.
-  wire i_present = i_app_r & (ifilt_mem[ifilt_idx] == ifilt_epoch_r);
+  wire i_present = (ifilt_mem[ifilt_idx] == ifilt_epoch_r);
   // Two-hit rule for appends (board r34: three append windows filled the
   // table to 512 with one-off kernel lines and slowed every round). An append
   // window records a residual miss only if an earlier append window of the
@@ -293,8 +293,16 @@ module bp_unicore_lite
   wire i_open = i_eligible & (i_trig_cnt_r == 4'(hwrec_i_learn_at_lp));
   wire i_open_app = i_eligible & ~i_open & (i_app_left_r != '0);
   wire i_cand = i_rec_v_r & ~i_close & i_miss & (i_line != i_last_r) & ~i_present;
-  wire i_rec = i_cand & (~i_app_r | i_seen);
-  wire i_mark = i_cand & i_app_r & ~i_seen;
+  // Silent multi-window learning (board r36: appends with the table already
+  // replaying grew it 190 -> 206 -> 512, as replayed lines evicted useful
+  // ones that then missed in every later window). All 1 + hwrec_i_append_lp
+  // windows now learn with the table not replaying (it is published only
+  // when the last one closes), and every window, the first included, records
+  // a line only on its second sighting: the table holds the lines that miss
+  // in at least two of the windows, so neither a short first window nor
+  // one-off kernel paths decide its contents.
+  wire i_rec = i_cand & i_seen;
+  wire i_mark = i_cand & ~i_seen;
   wire i_relearn = icache_prefix_count_v_lo & ~icache_prefix_clear_v_lo
     & (icache_prefix_count_lo == '0);
 
@@ -307,10 +315,9 @@ module bp_unicore_lite
   assign hwrec_i_entry_v = i_rec;
   assign hwrec_i_index = i_rec_idx_r[0+:hwrec_i_idx_w_lp];
   assign hwrec_i_paddr = {i_line, iline_lsb_lp'(0)};
-  assign hwrec_i_count_v = i_close;
-  // An overflowing window (the trap path ran into unrelated kernel work) is
-  // discarded: the table count stays 0 and the next eligible trigger relearns.
-  assign hwrec_i_count = (i_full & ~i_app_r) ? '0 : i_rec_idx_r;
+  // Published once, when the last learning window closes (or the table fills).
+  assign hwrec_i_count_v = i_close & i_app_r & ((i_app_left_r == '0) | i_full);
+  assign hwrec_i_count = i_rec_idx_r;
 
   always_ff @(posedge posedge_clk)
     if (reset_i) begin
