@@ -207,10 +207,19 @@ module bp_unicore_lite
   wire i_trig = icache_prefix_trigger_v_lo | dcache_replay_follow_trigger_lo;
   wire d_miss = dcache_req_v_lo & dcache_req_yumi_li
     & ((dcache_req_lo.msg_type == e_miss_load) | (dcache_req_lo.msg_type == e_miss_store));
-  wire i_miss = icache_req_v_lo & icache_req_yumi_li
+  wire i_miss_n = icache_req_v_lo & icache_req_yumi_li
     & (icache_req_lo.msg_type == e_miss_load) & (fetch_priv_lo != 2'b00);
   wire [paddr_width_p-line_lsb_lp-1:0] d_line = dcache_req_lo.addr[paddr_width_p-1:line_lsb_lp];
-  wire [paddr_width_p-iline_lsb_lp-1:0] i_line = icache_req_lo.addr[paddr_width_p-1:iline_lsb_lp];
+  wire [paddr_width_p-iline_lsb_lp-1:0] i_line_n = icache_req_lo.addr[paddr_width_p-1:iline_lsb_lp];
+  // I misses are recorded one cycle late (registered) so the presence-filter
+  // lookup below starts from a flop, off the I-cache request path.
+  logic i_miss_r;
+  logic [paddr_width_p-iline_lsb_lp-1:0] i_line;
+  always_ff @(posedge posedge_clk) begin
+    i_miss_r <= ~reset_i & i_miss_n;
+    i_line <= i_line_n;
+  end
+  wire i_miss = i_miss_r;
 
   logic [3:0][1:0] d_trig_cnt_r;
   logic d_rec_v_r;
@@ -246,6 +255,22 @@ module bp_unicore_lite
   localparam int hwrec_i_append_lp = 3;
   logic [1:0] i_app_left_r;
   logic i_app_r;
+  // Presence filter over the table's lines (4096 two-bit epoch entries,
+  // indexed by a hash of the line address): a miss whose line is (probably)
+  // already in the table is not recorded. During an append window the table
+  // is still replaying, so demand misses on lines it has not reached yet would
+  // otherwise be appended again (board-r33: the table filled with duplicates).
+  // A new first window advances the epoch (1, 2, 3, 1, ...; 0 = never
+  // written), emptying the filter at once; a hash collision or an entry three
+  // relearns old only drops an append, never adds a wrong line.
+  localparam int ifilt_w_lp = 12;
+  logic [1:0] ifilt_mem [0:(1<<ifilt_w_lp)-1];
+  logic [1:0] ifilt_epoch_r;
+  initial for (int k = 0; k < (1<<ifilt_w_lp); k++) ifilt_mem[k] = 2'b00;
+  wire [ifilt_w_lp-1:0] ifilt_idx = i_line[0+:ifilt_w_lp] ^ i_line[ifilt_w_lp+:ifilt_w_lp];
+  // Applied to append windows only, so a collision never drops a line of the
+  // first window.
+  wire i_present = i_app_r & (ifilt_mem[ifilt_idx] == ifilt_epoch_r);
   logic i_rec_v_r;
   logic [hwrec_i_cnt_w_lp-1:0] i_rec_idx_r;
   logic [paddr_width_p-iline_lsb_lp-1:0] i_last_r;
@@ -259,7 +284,7 @@ module bp_unicore_lite
   wire i_eligible = i_trig & ~i_rec_v_r & (long_urun_r | (hwrec_urun_lp == 0));
   wire i_open = i_eligible & (i_trig_cnt_r == 4'(hwrec_i_learn_at_lp));
   wire i_open_app = i_eligible & ~i_open & (i_app_left_r != '0);
-  wire i_rec = i_rec_v_r & ~i_close & i_miss & (i_line != i_last_r);
+  wire i_rec = i_rec_v_r & ~i_close & i_miss & (i_line != i_last_r) & ~i_present;
   wire i_relearn = icache_prefix_count_v_lo & ~icache_prefix_clear_v_lo
     & (icache_prefix_count_lo == '0);
 
@@ -292,6 +317,7 @@ module bp_unicore_lite
       i_last_r <= '0;
       i_app_left_r <= '0;
       i_app_r <= 1'b0;
+      ifilt_epoch_r <= 2'd0;   // the first window moves it to 1
       urun_r <= '0;
       long_urun_r <= 1'b0;
     end else begin
@@ -334,6 +360,7 @@ module bp_unicore_lite
       if (i_open) begin
         i_rec_v_r <= 1'b1;
         i_app_r <= 1'b0;
+        ifilt_epoch_r <= (ifilt_epoch_r == 2'd3) ? 2'd1 : ifilt_epoch_r + 2'd1;
         i_rec_idx_r <= '0;
         i_dseen_r <= '0;
         i_last_r <= '1;
@@ -355,11 +382,14 @@ module bp_unicore_lite
         i_trig_cnt_r <= '0;
         i_app_left_r <= '0;
       end
-      else if (i_full)
+      else if (i_full & ~i_app_r)   // only a first window that overflows relearns
         i_trig_cnt_r <= 4'(hwrec_i_learn_at_lp);
       else if (i_eligible & (i_trig_cnt_r != 4'(hwrec_i_learn_at_lp+1)))
         i_trig_cnt_r <= i_trig_cnt_r + 1'b1;
     end
+  always_ff @(posedge posedge_clk)
+    if (i_rec)
+      ifilt_mem[ifilt_idx] <= ifilt_epoch_r;
   // A counter-clear write (bit 63) must not overwrite a learned slot.
   assign sw_dconfig_v = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63] & ~dcache_replay_payload_lo[62];
 `else
