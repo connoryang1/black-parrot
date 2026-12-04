@@ -315,9 +315,11 @@ module bp_unicore_lite
   assign hwrec_i_entry_v = i_rec;
   assign hwrec_i_index = i_rec_idx_r[0+:hwrec_i_idx_w_lp];
   assign hwrec_i_paddr = {i_line, iline_lsb_lp'(0)};
-  // Published once, when the last learning window closes (or the table fills).
-  assign hwrec_i_count_v = i_close & i_app_r & ((i_app_left_r == '0) | i_full);
-  assign hwrec_i_count = i_rec_idx_r;
+  // Published once, when the last learning window closes. A window that
+  // fills the table (the learned path ran into unrelated kernel work) is
+  // discarded: count 0, and the next eligible trigger relearns from scratch.
+  assign hwrec_i_count_v = i_close & (i_full | (i_app_r & (i_app_left_r == '0)));
+  assign hwrec_i_count = i_full ? '0 : i_rec_idx_r;
 
   always_ff @(posedge posedge_clk)
     if (reset_i) begin
@@ -369,10 +371,10 @@ module bp_unicore_lite
         i_rec_v_r <= 1'b0;
         // a first window that published starts the append windows; an
         // overflowing one is discarded and relearns (below)
-        if (~i_app_r & ~i_full)
-          i_app_left_r <= 2'(hwrec_i_append_lp);
-        else if (i_app_r & i_full)
+        if (i_full)
           i_app_left_r <= '0;
+        else if (~i_app_r)
+          i_app_left_r <= 2'(hwrec_i_append_lp);
       end
       if (i_open) begin
         i_rec_v_r <= 1'b1;
@@ -399,7 +401,7 @@ module bp_unicore_lite
         i_trig_cnt_r <= '0;
         i_app_left_r <= '0;
       end
-      else if (i_full & ~i_app_r)   // only a first window that overflows relearns
+      else if (i_full)              // an overflowing window relearns
         i_trig_cnt_r <= 4'(hwrec_i_learn_at_lp);
       else if (i_eligible & (i_trig_cnt_r != 4'(hwrec_i_learn_at_lp+1)))
         i_trig_cnt_r <= i_trig_cnt_r + 1'b1;
