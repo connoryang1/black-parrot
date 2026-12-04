@@ -271,6 +271,14 @@ module bp_unicore_lite
   // Applied to append windows only, so a collision never drops a line of the
   // first window.
   wire i_present = i_app_r & (ifilt_mem[ifilt_idx] == ifilt_epoch_r);
+  // Two-hit rule for appends (board r34: three append windows filled the
+  // table to 512 with one-off kernel lines and slowed every round). An append
+  // window records a residual miss only if an earlier append window of the
+  // same epoch already missed on it; the first sighting just marks it here.
+  // The steady wake path misses every time, one-off paths rarely repeat.
+  logic [1:0] iseen_mem [0:(1<<ifilt_w_lp)-1];
+  initial for (int k = 0; k < (1<<ifilt_w_lp); k++) iseen_mem[k] = 2'b00;
+  wire i_seen = (iseen_mem[ifilt_idx] == ifilt_epoch_r);
   logic i_rec_v_r;
   logic [hwrec_i_cnt_w_lp-1:0] i_rec_idx_r;
   logic [paddr_width_p-iline_lsb_lp-1:0] i_last_r;
@@ -284,7 +292,9 @@ module bp_unicore_lite
   wire i_eligible = i_trig & ~i_rec_v_r & (long_urun_r | (hwrec_urun_lp == 0));
   wire i_open = i_eligible & (i_trig_cnt_r == 4'(hwrec_i_learn_at_lp));
   wire i_open_app = i_eligible & ~i_open & (i_app_left_r != '0);
-  wire i_rec = i_rec_v_r & ~i_close & i_miss & (i_line != i_last_r) & ~i_present;
+  wire i_cand = i_rec_v_r & ~i_close & i_miss & (i_line != i_last_r) & ~i_present;
+  wire i_rec = i_cand & (~i_app_r | i_seen);
+  wire i_mark = i_cand & i_app_r & ~i_seen;
   wire i_relearn = icache_prefix_count_v_lo & ~icache_prefix_clear_v_lo
     & (icache_prefix_count_lo == '0);
 
@@ -390,6 +400,9 @@ module bp_unicore_lite
   always_ff @(posedge posedge_clk)
     if (i_rec)
       ifilt_mem[ifilt_idx] <= ifilt_epoch_r;
+  always_ff @(posedge posedge_clk)
+    if (i_mark)
+      iseen_mem[ifilt_idx] <= ifilt_epoch_r;
   // A counter-clear write (bit 63) must not overwrite a learned slot.
   assign sw_dconfig_v = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63] & ~dcache_replay_payload_lo[62];
 `else
