@@ -277,13 +277,17 @@ module bp_unicore_lite
   // sightings (sim hw13: nothing admitted). The filters are block RAM with a
   // registered read (r38: as 16K-entry LUT-RAM they did not fit the PYNQ-Z2),
   // addressed by the raw miss so the entry is ready with the registered one.
-  // Each entry also holds a 6-bit tag of line bits the index folds away:
-  // the index passes the line-in-page bits through, so two pages whose page
-  // bits hash alike collide on all 64 lines, and the page seen second then
-  // looked already recorded and was never learned (board r38c: ~10% of fresh
-  // learns lost one 4 KiB page; sim hwrec_dalias).
-  localparam int dfilt_w_lp = 14;
-  localparam int dfilt_t_lp = 6;
+  // Each filter is 2-way set associative with a 7-bit line tag per way.
+  // The XOR-folded index maps whole pages onto each other (two pages whose
+  // page bits differ only in the low fold bits permute each other's 64
+  // lines), so an untagged entry let the page seen second look already
+  // recorded (board r38c: ~10% of fresh learns lost one 4 KiB page), and a
+  // tagged direct-mapped entry made the two pages evict each other's first
+  // sightings forever (sim hwrec_dalias r38d: nothing admitted). Two ways
+  // hold both pages; an entry is live only in the slot's current epoch.
+  localparam int dfilt_w_lp = 13;
+  localparam int dfilt_t_lp = 7;
+  localparam int dfilt_e_lp = dfilt_t_lp + 2;
   wire [dfilt_w_lp-1:0] dfilt_hash_n = d_line_n[0+:dfilt_w_lp] ^ d_line_n[dfilt_w_lp+:dfilt_w_lp];
   wire [dfilt_t_lp-1:0] dfilt_ltag_n = d_line_n[dfilt_w_lp+:dfilt_t_lp] ^ d_line_n[2*dfilt_w_lp+:dfilt_t_lp];
   wire [dfilt_w_lp+1:0] dfilt_ridx = {d_rec_slot_r, dfilt_hash_n};
@@ -293,20 +297,39 @@ module bp_unicore_lite
     dfilt_idx <= dfilt_ridx;
     dfilt_ltag <= dfilt_ltag_n;
   end
-  (* ram_style = "block" *) logic [dfilt_t_lp+1:0] dpres_mem [0:(1<<(dfilt_w_lp+2))-1];
-  (* ram_style = "block" *) logic [dfilt_t_lp+1:0] dseen_mem [0:(1<<(dfilt_w_lp+2))-1];
+  (* ram_style = "block" *) logic [2*dfilt_e_lp-1:0] dpres_mem [0:(1<<(dfilt_w_lp+2))-1];
+  (* ram_style = "block" *) logic [2*dfilt_e_lp-1:0] dseen_mem [0:(1<<(dfilt_w_lp+2))-1];
   initial for (int k = 0; k < (1<<(dfilt_w_lp+2)); k++) begin dpres_mem[k] = '0; dseen_mem[k] = '0; end
-  logic [dfilt_t_lp+1:0] dpres_q, dseen_q;
+  logic [2*dfilt_e_lp-1:0] dpres_rq, dseen_rq;
   always_ff @(posedge posedge_clk) begin
-    dpres_q <= dpres_mem[dfilt_ridx];
-    dseen_q <= dseen_mem[dfilt_ridx];
+    dpres_rq <= dpres_mem[dfilt_ridx];
+    dseen_rq <= dseen_mem[dfilt_ridx];
   end
+  // A write in the cycle of the read is not seen by the (read-first) RAM:
+  // forward the set just written.
+  logic dpres_wv_r, dseen_wv_r;
+  logic [dfilt_w_lp+1:0] dpres_wi_r, dseen_wi_r;
+  logic [2*dfilt_e_lp-1:0] dpres_wd_r, dseen_wd_r;
+  wire [2*dfilt_e_lp-1:0] dpres_q = (dpres_wv_r & (dpres_wi_r == dfilt_idx)) ? dpres_wd_r : dpres_rq;
+  wire [2*dfilt_e_lp-1:0] dseen_q = (dseen_wv_r & (dseen_wi_r == dfilt_idx)) ? dseen_wd_r : dseen_rq;
   // epoch 0 never matches: it marks an entry never written
-  wire [dfilt_t_lp+1:0] dfilt_tag = {dfilt_ltag, d_ep_r[d_rec_slot_r]};
+  wire [1:0] dfilt_ep = d_ep_r[d_rec_slot_r];
+  wire [dfilt_e_lp-1:0] dfilt_tag = {dfilt_ltag, dfilt_ep};
   // a lookup made under another slot's window (a trigger in between) misses
   wire dfilt_ok = (dfilt_idx[dfilt_w_lp+:2] == d_rec_slot_r);
-  wire d_present = dfilt_ok & (dpres_q == dfilt_tag);
-  wire d_seen = dfilt_ok & (dseen_q == dfilt_tag);
+  wire d_present = dfilt_ok & ((dpres_q[0+:dfilt_e_lp] == dfilt_tag) | (dpres_q[dfilt_e_lp+:dfilt_e_lp] == dfilt_tag));
+  wire d_seen = dfilt_ok & ((dseen_q[0+:dfilt_e_lp] == dfilt_tag) | (dseen_q[dfilt_e_lp+:dfilt_e_lp] == dfilt_tag));
+  // fill a way whose entry is from an old epoch, else evict by a tag bit
+  function automatic logic [2*dfilt_e_lp-1:0] dfilt_ins(logic [2*dfilt_e_lp-1:0] q, logic [dfilt_e_lp-1:0] t, logic [1:0] ep);
+    if (q[0+:2] != ep)
+      return {q[dfilt_e_lp+:dfilt_e_lp], t};
+    else if ((q[dfilt_e_lp+:2] != ep) | t[2])
+      return {t, q[0+:dfilt_e_lp]};
+    else
+      return {q[dfilt_e_lp+:dfilt_e_lp], t};
+  endfunction
+  wire [2*dfilt_e_lp-1:0] dpres_wd_n = dfilt_ins(dpres_q, dfilt_tag, dfilt_ep);
+  wire [2*dfilt_e_lp-1:0] dseen_wd_n = dfilt_ins(dseen_q, dfilt_tag, dfilt_ep);
   logic [hwrec_d_cnt_w_lp-1:0] d_budget_r;
   wire d_cand = d_rec_v_r & ~d_close & d_miss & (d_line != d_last_r) & ~d_present
     & (d_budget_r != d_lim);
@@ -507,10 +530,18 @@ module bp_unicore_lite
       iseen_mem[ifilt_idx] <= ifilt_epoch_r;
   always_ff @(posedge posedge_clk)
     if (d_rec & dfilt_ok)
-      dpres_mem[dfilt_idx] <= dfilt_tag;
+      dpres_mem[dfilt_idx] <= dpres_wd_n;
   always_ff @(posedge posedge_clk)
     if (d_mark & dfilt_ok)
-      dseen_mem[dfilt_idx] <= dfilt_tag;
+      dseen_mem[dfilt_idx] <= dseen_wd_n;
+  always_ff @(posedge posedge_clk) begin
+    dpres_wv_r <= ~reset_i & d_rec & dfilt_ok;
+    dseen_wv_r <= ~reset_i & d_mark & dfilt_ok;
+    dpres_wi_r <= dfilt_idx;
+    dseen_wi_r <= dfilt_idx;
+    dpres_wd_r <= dpres_wd_n;
+    dseen_wd_r <= dseen_wd_n;
+  end
   // A counter-clear write (bit 63) must not overwrite a learned slot.
   assign sw_dconfig_v = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63] & ~dcache_replay_payload_lo[62];
 `else
