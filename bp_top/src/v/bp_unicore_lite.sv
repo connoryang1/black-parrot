@@ -277,21 +277,32 @@ module bp_unicore_lite
   // sightings (sim hw13: nothing admitted). The filters are block RAM with a
   // registered read (r38: as 16K-entry LUT-RAM they did not fit the PYNQ-Z2),
   // addressed by the raw miss so the entry is ready with the registered one.
+  // Each entry also holds a 6-bit tag of line bits the index folds away:
+  // the index passes the line-in-page bits through, so two pages whose page
+  // bits hash alike collide on all 64 lines, and the page seen second then
+  // looked already recorded and was never learned (board r38c: ~10% of fresh
+  // learns lost one 4 KiB page; sim hwrec_dalias).
   localparam int dfilt_w_lp = 14;
+  localparam int dfilt_t_lp = 6;
   wire [dfilt_w_lp-1:0] dfilt_hash_n = d_line_n[0+:dfilt_w_lp] ^ d_line_n[dfilt_w_lp+:dfilt_w_lp];
+  wire [dfilt_t_lp-1:0] dfilt_ltag_n = d_line_n[dfilt_w_lp+:dfilt_t_lp] ^ d_line_n[2*dfilt_w_lp+:dfilt_t_lp];
   wire [dfilt_w_lp+1:0] dfilt_ridx = {d_rec_slot_r, dfilt_hash_n};
   logic [dfilt_w_lp+1:0] dfilt_idx;
-  always_ff @(posedge posedge_clk)
+  logic [dfilt_t_lp-1:0] dfilt_ltag;
+  always_ff @(posedge posedge_clk) begin
     dfilt_idx <= dfilt_ridx;
-  (* ram_style = "block" *) logic [1:0] dpres_mem [0:(1<<(dfilt_w_lp+2))-1];
-  (* ram_style = "block" *) logic [1:0] dseen_mem [0:(1<<(dfilt_w_lp+2))-1];
-  initial for (int k = 0; k < (1<<(dfilt_w_lp+2)); k++) begin dpres_mem[k] = 2'b00; dseen_mem[k] = 2'b00; end
-  logic [1:0] dpres_q, dseen_q;
+    dfilt_ltag <= dfilt_ltag_n;
+  end
+  (* ram_style = "block" *) logic [dfilt_t_lp+1:0] dpres_mem [0:(1<<(dfilt_w_lp+2))-1];
+  (* ram_style = "block" *) logic [dfilt_t_lp+1:0] dseen_mem [0:(1<<(dfilt_w_lp+2))-1];
+  initial for (int k = 0; k < (1<<(dfilt_w_lp+2)); k++) begin dpres_mem[k] = '0; dseen_mem[k] = '0; end
+  logic [dfilt_t_lp+1:0] dpres_q, dseen_q;
   always_ff @(posedge posedge_clk) begin
     dpres_q <= dpres_mem[dfilt_ridx];
     dseen_q <= dseen_mem[dfilt_ridx];
   end
-  wire [1:0] dfilt_tag = d_ep_r[d_rec_slot_r];
+  // epoch 0 never matches: it marks an entry never written
+  wire [dfilt_t_lp+1:0] dfilt_tag = {dfilt_ltag, d_ep_r[d_rec_slot_r]};
   // a lookup made under another slot's window (a trigger in between) misses
   wire dfilt_ok = (dfilt_idx[dfilt_w_lp+:2] == d_rec_slot_r);
   wire d_present = dfilt_ok & (dpres_q == dfilt_tag);
