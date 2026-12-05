@@ -289,7 +289,9 @@ module bp_unicore_lite
   localparam int dfilt_t_lp = 7;
   localparam int dfilt_e_lp = dfilt_t_lp + 2;
   wire [dfilt_w_lp-1:0] dfilt_hash_n = d_line_n[0+:dfilt_w_lp] ^ d_line_n[dfilt_w_lp+:dfilt_w_lp];
-  wire [dfilt_t_lp-1:0] dfilt_ltag_n = d_line_n[dfilt_w_lp+:dfilt_t_lp] ^ d_line_n[2*dfilt_w_lp+:dfilt_t_lp];
+  // line bits above the fold are folded by a shift: their count depends on
+  // paddr_width_p (a part-select past the top fails synthesis on the FPGA config)
+  wire [dfilt_t_lp-1:0] dfilt_ltag_n = d_line_n[dfilt_w_lp+:dfilt_t_lp] ^ dfilt_t_lp'(d_line_n >> (2*dfilt_w_lp));
   wire [dfilt_w_lp+1:0] dfilt_ridx = {d_rec_slot_r, dfilt_hash_n};
   logic [dfilt_w_lp+1:0] dfilt_idx;
   logic [dfilt_t_lp-1:0] dfilt_ltag;
