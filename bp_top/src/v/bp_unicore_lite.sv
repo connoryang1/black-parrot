@@ -262,7 +262,7 @@ module bp_unicore_lite
   // single-window recorder did: a window that runs on into a streaming scan
   // would otherwise mark the whole filter (sim hw12t: false second
   // sightings filled slot 0 with the other slot's stream).
-  localparam int dfilt_w_lp = 14;
+  localparam int dfilt_w_lp = 12;
   logic [3:0] dpres_mem [0:(1<<dfilt_w_lp)-1];
   logic [3:0] dseen_mem [0:(1<<dfilt_w_lp)-1];
   initial for (int k = 0; k < (1<<dfilt_w_lp); k++) begin dpres_mem[k] = 4'b0000; dseen_mem[k] = 4'b0000; end
