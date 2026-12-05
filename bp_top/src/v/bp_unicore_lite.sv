@@ -333,8 +333,18 @@ module bp_unicore_lite
   wire [2*dfilt_e_lp-1:0] dpres_wd_n = dfilt_ins(dpres_q, dfilt_tag, dfilt_ep);
   wire [2*dfilt_e_lp-1:0] dseen_wd_n = dfilt_ins(dseen_q, dfilt_tag, dfilt_ep);
   logic [hwrec_d_cnt_w_lp-1:0] d_budget_r;
+  // A relearn clears the slot's filter region (one set per idle write
+  // cycle, 8K cycles): the 2-bit epoch wraps every three learns, and a stale
+  // entry from three learns back made a recycled physical page look already
+  // recorded (board r38c/r38e: one page lost in a case's first replay cell;
+  // sim hwrec_dwrap). The slot does not learn until its region is clear.
+  logic [3:0] dscrub_pend_r;
+  logic dscrub_act_r;
+  logic [1:0] dscrub_slot;
+  logic [dfilt_w_lp-1:0] dscrub_ptr_r;
+  wire [1:0] dscrub_next = dscrub_pend_r[0] ? 2'd0 : dscrub_pend_r[1] ? 2'd1 : dscrub_pend_r[2] ? 2'd2 : 2'd3;
   wire d_cand = d_rec_v_r & ~d_close & d_miss & (d_line != d_last_r) & ~d_present
-    & (d_budget_r != d_lim);
+    & (d_budget_r != d_lim) & ~dscrub_pend_r[d_rec_slot_r];
   wire d_rec = d_cand & d_seen;
   wire d_mark = d_cand & ~d_seen;
   wire d_relearn = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63] & ~dcache_replay_payload_lo[62]
@@ -530,12 +540,43 @@ module bp_unicore_lite
   always_ff @(posedge posedge_clk)
     if (i_mark)
       iseen_mem[ifilt_idx] <= ifilt_epoch_r;
+  wire dpres_we = d_rec & dfilt_ok;
+  wire dseen_we = d_mark & dfilt_ok;
+  wire dscrub_go = dscrub_act_r & ~dpres_we & ~dseen_we;
+  wire [dfilt_w_lp+1:0] dscrub_idx = {dscrub_slot, dscrub_ptr_r};
   always_ff @(posedge posedge_clk)
-    if (d_rec & dfilt_ok)
-      dpres_mem[dfilt_idx] <= dpres_wd_n;
+    if (dpres_we | dscrub_go)
+      dpres_mem[dpres_we ? dfilt_idx : dscrub_idx] <= dpres_we ? dpres_wd_n : '0;
   always_ff @(posedge posedge_clk)
-    if (d_mark & dfilt_ok)
-      dseen_mem[dfilt_idx] <= dseen_wd_n;
+    if (dseen_we | dscrub_go)
+      dseen_mem[dseen_we ? dfilt_idx : dscrub_idx] <= dseen_we ? dseen_wd_n : '0;
+  wire [1:0] d_relearn_slot = dcache_replay_payload_lo[1:0];
+  always_ff @(posedge posedge_clk)
+    if (reset_i) begin
+      dscrub_pend_r <= '0;
+      dscrub_act_r <= 1'b0;
+      dscrub_slot <= '0;
+      dscrub_ptr_r <= '0;
+    end else begin
+      if (~dscrub_act_r & (dscrub_pend_r != '0)) begin
+        dscrub_act_r <= 1'b1;
+        dscrub_slot <= dscrub_next;
+        dscrub_ptr_r <= '0;
+      end else if (dscrub_go) begin
+        dscrub_ptr_r <= dscrub_ptr_r + 1'b1;
+        if (&dscrub_ptr_r) begin
+          dscrub_act_r <= 1'b0;
+          dscrub_pend_r[dscrub_slot] <= 1'b0;
+        end
+      end
+      // a relearn of the slot being cleared restarts its sweep (the set
+      // below wins over the clear above)
+      if (d_relearn) begin
+        dscrub_pend_r[d_relearn_slot] <= 1'b1;
+        if (dscrub_act_r & (d_relearn_slot == dscrub_slot))
+          dscrub_ptr_r <= '0;
+      end
+    end
   always_ff @(posedge posedge_clk) begin
     dpres_wv_r <= ~reset_i & d_rec & dfilt_ok;
     dseen_wv_r <= ~reset_i & d_mark & dfilt_ok;
