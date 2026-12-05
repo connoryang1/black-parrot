@@ -224,8 +224,19 @@ module bp_unicore_lite
   logic [3:0][1:0] d_trig_cnt_r;
   logic d_rec_v_r;
   logic [1:0] d_rec_slot_r;
-  logic [hwrec_d_cnt_w_lp-1:0] d_rec_idx_r;
   logic [paddr_width_p-line_lsb_lp-1:0] d_last_r;
+  // Silent multi-window D learning (board r37b: one boot's user-data slot
+  // learned a bad single window, work phase 19.0k vs 3.5k). As for the I
+  // table, a slot learns over 1 + hwrec_d_append_lp of its own windows with
+  // its count unpublished, and records a line only on its second sighting.
+  // Windows of different slots interleave (any trigger closes the open one),
+  // so the record index, windows left and filter epoch are per slot.
+  localparam int hwrec_d_append_lp = 3;
+  logic [3:0][hwrec_d_cnt_w_lp-1:0] d_idx_r;
+  logic [3:0][1:0] d_left_r;
+  logic [3:0][1:0] d_ep_r;
+  logic d_app_r;
+  wire [hwrec_d_cnt_w_lp-1:0] d_rec_idx_r = d_idx_r[d_rec_slot_r];
   // Per-slot learning cap: a config write with bit 62 set (bit 63 clear)
   // stores its count field as the slot's recording limit (0 = the whole slot)
   // without touching the slot's table or replay count. Software gives only a
@@ -240,7 +251,30 @@ module bp_unicore_lite
   wire d_full = d_rec_v_r & (d_rec_idx_r == d_lim);
   wire d_close = d_rec_v_r & (d_trig | d_full);
   wire d_open = d_trig & (d_trig_cnt_r[d_tslot] == 2'(hwrec_learn_at_lp));
-  wire d_rec = d_rec_v_r & ~d_close & d_miss & (d_line != d_last_r);
+  // windows left for each slot after a closing window updates its own count
+  wire [1:0] d_close_left = d_full ? 2'd0 : (~d_app_r ? 2'(hwrec_d_append_lp) : d_left_r[d_rec_slot_r]);
+  wire [1:0] d_tleft = (d_close & (d_rec_slot_r == d_tslot)) ? d_close_left : d_left_r[d_tslot];
+  wire d_open_app = d_trig & ~d_open & (d_tleft != '0);
+  // Presence and first-sighting filters (as for I), indexed by a hash of the
+  // line and tagged {slot, learning epoch}, so one slot's marks never count
+  // as another slot's sighting. Each window considers only its first d_lim
+  // candidate misses (the slot's cap, else the table size), as the
+  // single-window recorder did: a window that runs on into a streaming scan
+  // would otherwise mark the whole filter (sim hw12t: false second
+  // sightings filled slot 0 with the other slot's stream).
+  localparam int dfilt_w_lp = 14;
+  logic [3:0] dpres_mem [0:(1<<dfilt_w_lp)-1];
+  logic [3:0] dseen_mem [0:(1<<dfilt_w_lp)-1];
+  initial for (int k = 0; k < (1<<dfilt_w_lp); k++) begin dpres_mem[k] = 4'b0000; dseen_mem[k] = 4'b0000; end
+  wire [dfilt_w_lp-1:0] dfilt_idx = d_line[0+:dfilt_w_lp] ^ d_line[dfilt_w_lp+:dfilt_w_lp];
+  wire [3:0] dfilt_tag = {d_rec_slot_r, d_ep_r[d_rec_slot_r]};
+  wire d_present = (dpres_mem[dfilt_idx] == dfilt_tag);
+  wire d_seen = (dseen_mem[dfilt_idx] == dfilt_tag);
+  logic [hwrec_d_cnt_w_lp-1:0] d_budget_r;
+  wire d_cand = d_rec_v_r & ~d_close & d_miss & (d_line != d_last_r) & ~d_present
+    & (d_budget_r != d_lim);
+  wire d_rec = d_cand & d_seen;
+  wire d_mark = d_cand & ~d_seen;
   wire d_relearn = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63] & ~dcache_replay_payload_lo[62]
     & (dcache_replay_payload_lo[7:2] == '0)
     & (dcache_replay_payload_lo[36:32] == '0);
@@ -310,7 +344,8 @@ module bp_unicore_lite
   assign hwrec_d_slot = d_rec_slot_r;
   assign hwrec_d_index = d_rec_idx_r[0+:hwrec_d_idx_w_lp];
   assign hwrec_d_paddr = {d_line, line_lsb_lp'(0)};
-  assign hwrec_d_config_v = d_close;
+  // A slot's count is published once, when its last window closes or fills.
+  assign hwrec_d_config_v = d_close & (d_full | (d_app_r & (d_left_r[d_rec_slot_r] == '0)));
   assign hwrec_d_count = d_rec_idx_r;
   assign hwrec_i_entry_v = i_rec;
   assign hwrec_i_index = i_rec_idx_r[0+:hwrec_i_idx_w_lp];
@@ -327,7 +362,11 @@ module bp_unicore_lite
       d_cap_r <= '0;
       d_rec_v_r <= 1'b0;
       d_rec_slot_r <= '0;
-      d_rec_idx_r <= '0;
+      d_idx_r <= '0;
+      d_left_r <= '0;
+      d_ep_r <= '0;
+      d_app_r <= 1'b0;
+      d_budget_r <= '0;
       d_last_r <= '0;
       i_trig_cnt_r <= '0;
       i_dseen_r <= '0;
@@ -341,22 +380,39 @@ module bp_unicore_lite
       long_urun_r <= 1'b0;
     end else begin
       // D: a closing trigger may open the next window in the same cycle.
-      if (d_close)
+      if (d_close) begin
         d_rec_v_r <= 1'b0;
+        d_left_r[d_rec_slot_r] <= d_close_left;
+      end
       if (d_open) begin
         d_rec_v_r <= 1'b1;
+        d_app_r <= 1'b0;
         d_rec_slot_r <= d_tslot;
-        d_rec_idx_r <= '0;
+        d_idx_r[d_tslot] <= '0;
+        d_budget_r <= '0;
+        d_left_r[d_tslot] <= '0;
+        d_ep_r[d_tslot] <= (d_ep_r[d_tslot] == 2'd3) ? 2'd1 : d_ep_r[d_tslot] + 2'd1;
         d_last_r <= '1;
-      end else if (d_rec) begin
-        d_rec_idx_r <= d_rec_idx_r + 1'b1;
+      end else if (d_open_app) begin
+        d_rec_v_r <= 1'b1;
+        d_app_r <= 1'b1;
+        d_rec_slot_r <= d_tslot;
+        d_left_r[d_tslot] <= d_tleft - 1'b1;
+        d_budget_r <= '0;
+        d_last_r <= '1;
+      end else if (d_cand) begin
+        d_budget_r <= d_budget_r + 1'b1;
         d_last_r <= d_line;
+        if (d_rec)
+          d_idx_r[d_rec_slot_r] <= d_idx_r[d_rec_slot_r] + 1'b1;
       end
       if (d_cap_v)
         d_cap_r[dcache_replay_payload_lo[1:0]] <= (d_cap_wide > 11'(dreplay_entries_p))
           ? hwrec_d_cnt_w_lp'(dreplay_entries_p) : d_cap_wide[0+:hwrec_d_cnt_w_lp];
-      if (d_relearn)
+      if (d_relearn) begin
         d_trig_cnt_r[dcache_replay_payload_lo[1:0]] <= '0;
+        d_left_r[dcache_replay_payload_lo[1:0]] <= '0;
+      end
       else if (d_trig & (d_trig_cnt_r[d_tslot] != 2'(hwrec_learn_at_lp+1)))
         d_trig_cnt_r[d_tslot] <= d_trig_cnt_r[d_tslot] + 1'b1;
 
@@ -412,6 +468,12 @@ module bp_unicore_lite
   always_ff @(posedge posedge_clk)
     if (i_mark)
       iseen_mem[ifilt_idx] <= ifilt_epoch_r;
+  always_ff @(posedge posedge_clk)
+    if (d_rec)
+      dpres_mem[dfilt_idx] <= dfilt_tag;
+  always_ff @(posedge posedge_clk)
+    if (d_mark)
+      dseen_mem[dfilt_idx] <= dfilt_tag;
   // A counter-clear write (bit 63) must not overwrite a learned slot.
   assign sw_dconfig_v = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63] & ~dcache_replay_payload_lo[62];
 `else
