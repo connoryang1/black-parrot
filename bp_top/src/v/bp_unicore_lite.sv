@@ -205,11 +205,20 @@ module bp_unicore_lite
   wire d_trig = dcache_replay_trigger_v_lo;
   wire [1:0] d_tslot = dcache_replay_payload_lo[1:0];
   wire i_trig = icache_prefix_trigger_v_lo | dcache_replay_follow_trigger_lo;
-  wire d_miss = dcache_req_v_lo & dcache_req_yumi_li
+  wire d_miss_n = dcache_req_v_lo & dcache_req_yumi_li
     & ((dcache_req_lo.msg_type == e_miss_load) | (dcache_req_lo.msg_type == e_miss_store));
   wire i_miss_n = icache_req_v_lo & icache_req_yumi_li
     & (icache_req_lo.msg_type == e_miss_load) & (fetch_priv_lo != 2'b00);
-  wire [paddr_width_p-line_lsb_lp-1:0] d_line = dcache_req_lo.addr[paddr_width_p-1:line_lsb_lp];
+  wire [paddr_width_p-line_lsb_lp-1:0] d_line_n = dcache_req_lo.addr[paddr_width_p-1:line_lsb_lp];
+  // D misses are also recorded one cycle late: the cycle in between reads the
+  // block-RAM learning filters below.
+  logic d_miss_r;
+  logic [paddr_width_p-line_lsb_lp-1:0] d_line;
+  always_ff @(posedge posedge_clk) begin
+    d_miss_r <= ~reset_i & d_miss_n;
+    d_line <= d_line_n;
+  end
+  wire d_miss = d_miss_r;
   wire [paddr_width_p-iline_lsb_lp-1:0] i_line_n = icache_req_lo.addr[paddr_width_p-1:iline_lsb_lp];
   // I misses are recorded one cycle late (registered) so the presence-filter
   // lookup below starts from a flop, off the I-cache request path.
@@ -262,14 +271,31 @@ module bp_unicore_lite
   // single-window recorder did: a window that runs on into a streaming scan
   // would otherwise mark the whole filter (sim hw12t: false second
   // sightings filled slot 0 with the other slot's stream).
-  localparam int dfilt_w_lp = 12;
-  logic [3:0] dpres_mem [0:(1<<dfilt_w_lp)-1];
-  logic [3:0] dseen_mem [0:(1<<dfilt_w_lp)-1];
-  initial for (int k = 0; k < (1<<dfilt_w_lp); k++) begin dpres_mem[k] = 4'b0000; dseen_mem[k] = 4'b0000; end
-  wire [dfilt_w_lp-1:0] dfilt_idx = d_line[0+:dfilt_w_lp] ^ d_line[dfilt_w_lp+:dfilt_w_lp];
-  wire [3:0] dfilt_tag = {d_rec_slot_r, d_ep_r[d_rec_slot_r]};
-  wire d_present = (dpres_mem[dfilt_idx] == dfilt_tag);
-  wire d_seen = (dseen_mem[dfilt_idx] == dfilt_tag);
+  // Each slot owns a quarter of the filter (index {slot, hash}), so one slot's
+  // marks never overwrite another's: with a shared 4K filter, the eviction
+  // stream of one slot aliased the other slot's lines and erased their first
+  // sightings (sim hw13: nothing admitted). The filters are block RAM with a
+  // registered read (r38: as 16K-entry LUT-RAM they did not fit the PYNQ-Z2),
+  // addressed by the raw miss so the entry is ready with the registered one.
+  localparam int dfilt_w_lp = 14;
+  wire [dfilt_w_lp-1:0] dfilt_hash_n = d_line_n[0+:dfilt_w_lp] ^ d_line_n[dfilt_w_lp+:dfilt_w_lp];
+  wire [dfilt_w_lp+1:0] dfilt_ridx = {d_rec_slot_r, dfilt_hash_n};
+  logic [dfilt_w_lp+1:0] dfilt_idx;
+  always_ff @(posedge posedge_clk)
+    dfilt_idx <= dfilt_ridx;
+  (* ram_style = "block" *) logic [1:0] dpres_mem [0:(1<<(dfilt_w_lp+2))-1];
+  (* ram_style = "block" *) logic [1:0] dseen_mem [0:(1<<(dfilt_w_lp+2))-1];
+  initial for (int k = 0; k < (1<<(dfilt_w_lp+2)); k++) begin dpres_mem[k] = 2'b00; dseen_mem[k] = 2'b00; end
+  logic [1:0] dpres_q, dseen_q;
+  always_ff @(posedge posedge_clk) begin
+    dpres_q <= dpres_mem[dfilt_ridx];
+    dseen_q <= dseen_mem[dfilt_ridx];
+  end
+  wire [1:0] dfilt_tag = d_ep_r[d_rec_slot_r];
+  // a lookup made under another slot's window (a trigger in between) misses
+  wire dfilt_ok = (dfilt_idx[dfilt_w_lp+:2] == d_rec_slot_r);
+  wire d_present = dfilt_ok & (dpres_q == dfilt_tag);
+  wire d_seen = dfilt_ok & (dseen_q == dfilt_tag);
   logic [hwrec_d_cnt_w_lp-1:0] d_budget_r;
   wire d_cand = d_rec_v_r & ~d_close & d_miss & (d_line != d_last_r) & ~d_present
     & (d_budget_r != d_lim);
@@ -469,10 +495,10 @@ module bp_unicore_lite
     if (i_mark)
       iseen_mem[ifilt_idx] <= ifilt_epoch_r;
   always_ff @(posedge posedge_clk)
-    if (d_rec)
+    if (d_rec & dfilt_ok)
       dpres_mem[dfilt_idx] <= dfilt_tag;
   always_ff @(posedge posedge_clk)
-    if (d_mark)
+    if (d_mark & dfilt_ok)
       dseen_mem[dfilt_idx] <= dfilt_tag;
   // A counter-clear write (bit 63) must not overwrite a learned slot.
   assign sw_dconfig_v = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63] & ~dcache_replay_payload_lo[62];
