@@ -1134,10 +1134,14 @@ module bp_unicore_lite
      ,.downstream_complete_i(dcache_prefetch_complete_status_lo)
      ,.follow_ready_i(~icache_prefix_status_lo[1])
      ,.follow_active_i(icache_prefix_status_lo[1])
-     // configured-count field starts at bit 4 and is clog2(entries+1) wide
-     // (256: 12:4, 512: 13:4, 1024: 14:4); a fixed 12:4 read a 512- or
-     // 1024-entry count as zero, so data replay did not wait for the code launch.
-     ,.follow_configured_i(|icache_prefix_status_lo[4+:$clog2(iprefix_entries_p+1)])
+     // Data replay waits for the follow's code replay only if that trigger
+     // will be accepted. The configured-count field starts at bit 4 and is
+     // clog2(entries+1) wide (a fixed 12:4 read a 512/1024 count as zero).
+     // With IPART the follow uses the last partition, and the code controller
+     // drops it while that partition is empty; waiting then would hang the
+     // data replay (no timeout), as sim hwrec_ifollow showed.
+     ,.follow_configured_i(ipart_lp ? (ip_cnt_r[ip_last_r] != '0)
+                           : |icache_prefix_status_lo[4+:$clog2(iprefix_entries_p+1)])
      ,.follow_trigger_o(dcache_replay_follow_trigger_lo)
      ,.clear_counters_i(dcache_replay_config_v_lo
                         & dcache_replay_payload_lo[dword_width_gp-1])
