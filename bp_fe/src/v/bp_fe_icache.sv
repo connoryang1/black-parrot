@@ -464,12 +464,33 @@ module bp_fe_icache
      ,.data_o(paddr_tv_r)
      );
 
+  // Kernel-way reservation baseline (BP_ICACHE_KWAYS = K, 0 < K < assoc_p):
+  // a demand fill of a line in the kernel image's physical range
+  // [BP_ICACHE_KLO_MB, BP_ICACHE_KHI_MB) MiB may use only ways [0, K); any
+  // other line only ways [K, assoc_p). A static way partition, the usual
+  // alternative to replay for keeping kernel code resident. Hits are unchanged.
+`ifdef BP_ICACHE_KWAYS
+`ifndef BP_ICACHE_KLO_MB
+`define BP_ICACHE_KLO_MB 2050
+`endif
+`ifndef BP_ICACHE_KHI_MB
+`define BP_ICACHE_KHI_MB 2074
+`endif
+  wire [paddr_width_p-21:0] paddr_tv_mb = paddr_tv_r[paddr_width_p-1:20];
+  wire kline_tv = (paddr_tv_mb >= (paddr_width_p-20)'(`BP_ICACHE_KLO_MB))
+                & (paddr_tv_mb < (paddr_width_p-20)'(`BP_ICACHE_KHI_MB));
+  wire [assoc_p-1:0] kways_low = assoc_p'((1 << `BP_ICACHE_KWAYS) - 1);
+  wire [assoc_p-1:0] kways_dis = (`BP_ICACHE_KWAYS == 0) ? '0 : kline_tv ? ~kways_low : kways_low;
+`else
+  wire [assoc_p-1:0] kways_dis = '0;
+`endif
+
   logic [lg_assoc_lp-1:0] invalid_way_tv;
   logic invalid_exist_tv;
   bsg_priority_encode
    #(.width_p(assoc_p), .lo_to_hi_p(1))
    pe_invalid
-    (.i(~way_v_tv_r)
+    (.i(~way_v_tv_r & ~kways_dis)
      ,.v_o(invalid_exist_tv)
      ,.addr_o(invalid_way_tv)
      );
@@ -689,10 +710,14 @@ module bp_fe_icache
   // Demand victim: steer the pseudo-LRU away from protected replay lines.
   logic [assoc_p-1:0] replay_protect_victim_mask, replay_protect_row;
   logic [`BSG_SAFE_MINUS(assoc_p, 2):0] replay_protect_lru_mask, replay_protect_lru_data;
+  // The way partition always holds; replay protection yields if both together
+  // would disable every way.
+  wire [assoc_p-1:0] demand_victim_both = replay_protect_victim_mask | kways_dis;
+  wire [assoc_p-1:0] demand_victim_dis = &demand_victim_both ? kways_dis : demand_victim_both;
   bsg_lru_pseudo_tree_backup
    #(.ways_p(assoc_p))
    replay_protect_backup
-    (.disabled_ways_i(replay_protect_victim_mask)
+    (.disabled_ways_i(demand_victim_dis)
      ,.modify_mask_o(replay_protect_lru_mask)
      ,.modify_data_o(replay_protect_lru_data)
      );
