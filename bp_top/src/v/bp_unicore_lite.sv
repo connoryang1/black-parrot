@@ -199,6 +199,26 @@ module bp_unicore_lite
   logic [hwrec_i_idx_w_lp-1:0] hwrec_i_index;
   logic [hwrec_i_cnt_w_lp-1:0] hwrec_i_count;
   logic [paddr_width_p-1:0] hwrec_d_paddr, hwrec_i_paddr;
+  // Partitioned code table (BP_REPLAY_HWREC_IPART, needs BP_REPLAY_HWREC).
+  // The table splits into two halves, each learned and replayed on its own,
+  // so two kernel paths (e.g. the waker's FUTEX_WAKE and the blocker's
+  // FUTEX_WAIT) each replay their own lines in their own order. CSR 0x5c0
+  // write value: bit 0 partition, bit 1 start only if no replay is running
+  // (otherwise a trigger preempts the running replay; the shared table used
+  // to drop it), bit 2 use the last triggered partition (the switch hook).
+  // A partition replays only once it has published; its count is kept here
+  // and the controller replays the half as a range.
+`ifdef BP_REPLAY_HWREC_IPART
+  localparam bit ipart_lp = 1'b1;
+`else
+  localparam bit ipart_lp = 1'b0;
+`endif
+  localparam int ipart_els_lp = iprefix_entries_p / 2;
+  wire [8:0] ip_arg = icache_prefix_trigger_start_lo;
+  logic ip_last_r;
+  wire ip_tp = (dcache_replay_follow_trigger_lo | ip_arg[2]) ? ip_last_r : ip_arg[0];
+  logic [hwrec_i_cnt_w_lp-1:0] ip_cnt_r [2];
+  wire ip_ti = ipart_lp & ip_tp;
 `ifdef BP_REPLAY_HWREC
   localparam int line_lsb_lp = $clog2(dcache_block_width_p/8);
   localparam int iline_lsb_lp = $clog2(icache_block_width_p/8);
@@ -351,7 +371,9 @@ module bp_unicore_lite
     & (dcache_replay_payload_lo[7:2] == '0)
     & (dcache_replay_payload_lo[36:32] == '0);
 
-  logic [3:0] i_trig_cnt_r;
+  logic [3:0] i_trig_cnt_p [2];
+  wire [3:0] i_trig_cnt_r = i_trig_cnt_p[ip_ti];
+  logic i_part_r;                   // partition the current learning belongs to
   logic [1:0] i_dseen_r;
   // Append learning: one window cannot be trusted to see the whole path
   // (board r29-r31: 304-313-line tables missing ~70 wake-path lines on some
@@ -390,14 +412,15 @@ module bp_unicore_lite
   logic [paddr_width_p-iline_lsb_lp-1:0] i_last_r;
   logic [12:0] urun_r;
   logic long_urun_r;
-  wire i_full = i_rec_v_r & (i_rec_idx_r == hwrec_i_cnt_w_lp'(iprefix_entries_p));
+  wire i_full = i_rec_v_r & (i_rec_idx_r == hwrec_i_cnt_w_lp'(ipart_lp ? ipart_els_lp : iprefix_entries_p));
   // Close at the first user fetch after two D triggers (the woken partner
   // returning to user mode), so later kernel activity in the partner's turn
   // (timer ticks, faults) stays out; an I trigger also closes (bare metal).
   wire i_close = i_rec_v_r & (((i_trig | (fetch_priv_lo == 2'b00)) & (i_dseen_r == 2'd2)) | i_full);
-  wire i_eligible = i_trig & ~i_rec_v_r & (long_urun_r | (hwrec_urun_lp == 0));
+  wire i_eligible = i_trig & ~i_rec_v_r & (long_urun_r | (hwrec_urun_lp == 0))
+    & ~(ipart_lp & (i_app_left_r != '0) & (i_part_r != ip_tp));
   wire i_open = i_eligible & (i_trig_cnt_r == 4'(hwrec_i_learn_at_lp));
-  wire i_open_app = i_eligible & ~i_open & (i_app_left_r != '0);
+  wire i_open_app = i_eligible & ~i_open & (i_app_left_r != '0) & (~ipart_lp | (ip_tp == i_part_r));
   wire i_cand = i_rec_v_r & ~i_close & i_miss & (i_line != i_last_r) & ~i_present;
   // Silent multi-window learning (board r36: appends with the table already
   // replaying grew it 190 -> 206 -> 512, as replayed lines evicted useful
@@ -420,13 +443,16 @@ module bp_unicore_lite
   assign hwrec_d_config_v = d_close & (d_full | (d_app_r & (d_left_r[d_rec_slot_r] == '0)));
   assign hwrec_d_count = d_rec_idx_r;
   assign hwrec_i_entry_v = i_rec;
-  assign hwrec_i_index = i_rec_idx_r[0+:hwrec_i_idx_w_lp];
+  assign hwrec_i_index = ipart_lp ? {i_part_r, i_rec_idx_r[0+:hwrec_i_idx_w_lp-1]} : i_rec_idx_r[0+:hwrec_i_idx_w_lp];
   assign hwrec_i_paddr = {i_line, iline_lsb_lp'(0)};
   // Published once, when the last learning window closes. A window that
   // fills the table (the learned path ran into unrelated kernel work) is
   // discarded: count 0, and the next eligible trigger relearns from scratch.
   assign hwrec_i_count_v = i_close & (i_full | (i_app_r & (i_app_left_r == '0)));
-  assign hwrec_i_count = i_full ? '0 : i_rec_idx_r;
+  // IPART: a full window is kept (truncated to the half) rather than
+  // discarded, and the controller's count covers the whole table; the
+  // per-partition count bounds each range.
+  assign hwrec_i_count = ipart_lp ? hwrec_i_cnt_w_lp'(iprefix_entries_p) : (i_full ? '0 : i_rec_idx_r);
 
   always_ff @(posedge posedge_clk)
     if (reset_i) begin
@@ -440,7 +466,12 @@ module bp_unicore_lite
       d_app_r <= 1'b0;
       d_budget_r <= '0;
       d_last_r <= '0;
-      i_trig_cnt_r <= '0;
+      i_trig_cnt_p[0] <= '0;
+      i_trig_cnt_p[1] <= '0;
+      i_part_r <= 1'b0;
+      ip_last_r <= 1'b0;
+      ip_cnt_r[0] <= '0;
+      ip_cnt_r[1] <= '0;
       i_dseen_r <= '0;
       i_rec_v_r <= 1'b0;
       i_rec_idx_r <= '0;
@@ -504,9 +535,14 @@ module bp_unicore_lite
         else if (~i_app_r)
           i_app_left_r <= 2'(hwrec_i_append_lp);
       end
+      if (ipart_lp & i_trig)
+        ip_last_r <= ip_tp;
+      if (ipart_lp & hwrec_i_count_v)
+        ip_cnt_r[i_part_r] <= i_rec_idx_r;
       if (i_open) begin
         i_rec_v_r <= 1'b1;
         i_app_r <= 1'b0;
+        i_part_r <= ip_tp;
         ifilt_epoch_r <= (ifilt_epoch_r == 2'd3) ? 2'd1 : ifilt_epoch_r + 2'd1;
         i_rec_idx_r <= '0;
         i_dseen_r <= '0;
@@ -526,13 +562,16 @@ module bp_unicore_lite
           i_dseen_r <= i_dseen_r + 1'b1;
       end
       if (i_relearn) begin
-        i_trig_cnt_r <= '0;
+        i_trig_cnt_p[0] <= '0;
+        i_trig_cnt_p[1] <= '0;
         i_app_left_r <= '0;
+        ip_cnt_r[0] <= '0;
+        ip_cnt_r[1] <= '0;
       end
-      else if (i_full)              // an overflowing window relearns
-        i_trig_cnt_r <= 4'(hwrec_i_learn_at_lp);
+      else if (i_full)              // an overflowing window relearns (IPART: keeps it, done)
+        i_trig_cnt_p[ipart_lp & i_part_r] <= ipart_lp ? 4'(hwrec_i_learn_at_lp+1) : 4'(hwrec_i_learn_at_lp);
       else if (i_eligible & (i_trig_cnt_r != 4'(hwrec_i_learn_at_lp+1)))
-        i_trig_cnt_r <= i_trig_cnt_r + 1'b1;
+        i_trig_cnt_p[ip_ti] <= i_trig_cnt_r + 1'b1;
     end
   always_ff @(posedge posedge_clk)
     if (i_rec)
@@ -600,6 +639,9 @@ module bp_unicore_lite
   assign hwrec_i_paddr = '0;
   assign hwrec_i_count_v = 1'b0;
   assign hwrec_i_count = '0;
+  assign ip_last_r = 1'b0;
+  assign ip_cnt_r[0] = '0;
+  assign ip_cnt_r[1] = '0;
 `endif
   logic dcache_replay_core_yumi_lo, dcache_replay_core_accepted_lo;
   logic [`BSG_WIDTH(dcache_prefetch_els_p+1)-1:0]
@@ -927,13 +969,17 @@ module bp_unicore_lite
      ,.count_write_v_i(icache_prefix_count_v_lo | hwrec_i_count_v)
      ,.count_i(hwrec_i_count_v ? hwrec_i_count : icache_prefix_count_lo[0+:$clog2(iprefix_entries_p+1)])
      ,.clear_counters_i(icache_prefix_clear_v_lo)
-     ,.trigger_v_i(icache_prefix_trigger_v_lo
-                   | dcache_replay_follow_trigger_lo)
-     ,.trigger_range_v_i(icache_prefix_trigger_v_lo
+     ,.trigger_v_i(ipart_lp
+                   ? ((icache_prefix_trigger_v_lo | dcache_replay_follow_trigger_lo) & (ip_cnt_r[ip_tp] != '0))
+                   : (icache_prefix_trigger_v_lo | dcache_replay_follow_trigger_lo))
+     ,.trigger_range_v_i(ipart_lp | (icache_prefix_trigger_v_lo
                          & ~dcache_replay_follow_trigger_lo
-                         & icache_prefix_trigger_range_v_lo)
-     ,.trigger_start_i(icache_prefix_trigger_start_lo[0+:$clog2(iprefix_entries_p)])
-     ,.trigger_count_i(icache_prefix_trigger_count_lo[0+:$clog2(iprefix_entries_p+1)])
+                         & icache_prefix_trigger_range_v_lo))
+     ,.trigger_start_i(ipart_lp ? {ip_tp, ($clog2(iprefix_entries_p)-1)'(0)}
+                       : icache_prefix_trigger_start_lo[0+:$clog2(iprefix_entries_p)])
+     ,.trigger_count_i(ipart_lp ? ip_cnt_r[ip_tp]
+                       : icache_prefix_trigger_count_lo[0+:$clog2(iprefix_entries_p+1)])
+     ,.trigger_preempt_i(ipart_lp & icache_prefix_trigger_v_lo & ~dcache_replay_follow_trigger_lo & ~ip_arg[1])
      ,.resident_query_v_o(icache_replay_query_v_lo)
      ,.resident_query_paddr_o(icache_replay_query_paddr_lo)
      ,.resident_i(icache_replay_query_hit_li)
