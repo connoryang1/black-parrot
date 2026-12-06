@@ -183,8 +183,11 @@ module bp_icache_replay_ctrl
   end
 
   initial begin
-    assert (els_p == 256 || els_p == 512)
-      else $error("shared I-cache replay CSR encoding supports 256 or 512 entries");
+    // 1024 entries are for the partitioned recorder (BP_REPLAY_HWREC_IPART),
+    // which supplies start and count itself; the 9/10-bit M-mode CSR fields
+    // then reach only the low 512 entries.
+    assert (els_p == 256 || els_p == 512 || els_p == 1024)
+      else $error("shared I-cache replay CSR encoding supports 256, 512 or 1024 entries");
     assert (paddr_width_p <= 64 - index_width_lp)
       else $error("shared I-cache replay entry does not fit one CSR payload");
   end

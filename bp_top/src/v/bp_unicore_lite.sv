@@ -964,10 +964,10 @@ module bp_unicore_lite
      ,.direct_paddr_i(icache_replay_paddr_lo)
      ,.direct_ready_o(icache_replay_direct_ready_lo)
      ,.entry_write_v_i(icache_prefix_entry_v_lo | hwrec_i_entry_v)
-     ,.entry_write_index_i(hwrec_i_entry_v ? hwrec_i_index : icache_prefix_entry_index_lo[0+:$clog2(iprefix_entries_p)])
+     ,.entry_write_index_i(hwrec_i_entry_v ? hwrec_i_index : $clog2(iprefix_entries_p)'(icache_prefix_entry_index_lo))
      ,.entry_write_paddr_i(hwrec_i_entry_v ? hwrec_i_paddr : icache_prefix_entry_paddr_lo)
      ,.count_write_v_i(icache_prefix_count_v_lo | hwrec_i_count_v)
-     ,.count_i(hwrec_i_count_v ? hwrec_i_count : icache_prefix_count_lo[0+:$clog2(iprefix_entries_p+1)])
+     ,.count_i(hwrec_i_count_v ? hwrec_i_count : $clog2(iprefix_entries_p+1)'(icache_prefix_count_lo))
      ,.clear_counters_i(icache_prefix_clear_v_lo)
      ,.trigger_v_i(ipart_lp
                    ? ((icache_prefix_trigger_v_lo | dcache_replay_follow_trigger_lo) & (ip_cnt_r[ip_tp] != '0))
@@ -976,9 +976,9 @@ module bp_unicore_lite
                          & ~dcache_replay_follow_trigger_lo
                          & icache_prefix_trigger_range_v_lo))
      ,.trigger_start_i(ipart_lp ? {ip_tp, ($clog2(iprefix_entries_p)-1)'(0)}
-                       : icache_prefix_trigger_start_lo[0+:$clog2(iprefix_entries_p)])
+                       : $clog2(iprefix_entries_p)'(icache_prefix_trigger_start_lo))
      ,.trigger_count_i(ipart_lp ? ip_cnt_r[ip_tp]
-                       : icache_prefix_trigger_count_lo[0+:$clog2(iprefix_entries_p+1)])
+                       : $clog2(iprefix_entries_p+1)'(icache_prefix_trigger_count_lo))
      ,.trigger_preempt_i(ipart_lp & icache_prefix_trigger_v_lo & ~dcache_replay_follow_trigger_lo & ~ip_arg[1])
      ,.resident_query_v_o(icache_replay_query_v_lo)
      ,.resident_query_paddr_o(icache_replay_query_paddr_lo)
