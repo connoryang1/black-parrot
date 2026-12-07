@@ -65,12 +65,18 @@ module bp_be_scheduler
    // Top-level state supplies whether its protected call/return edge is legal.
    , input                                    legacy_context_user_enable_i
    , input                                    rpc_call_ready_i
+   , input [4:0]                              rpc_call_ready_debug_i
    , input                                    rpc_return_ready_i
+   , input [dpath_width_gp-1:0]               rpc_token_i
+   , input [context_id_width_p-1:0]           rpc_caller_context_i
+   , input [context_id_width_p-1:0]           rpc_server_context_i
+   , input [7:0]                              rpc_request_words_i
    , input                                    rpc_install_v_i
    , input [thread_id_width_p-1:0]            rpc_install_thread_id_i
+   , input [0:0]                              rpc_install_line_index_i
    , input [15:0]                             rpc_install_w_mask_i
    , input [15:0][dpath_width_gp-1:0]         rpc_install_w_data_i
-   , output logic [3:0][dpath_width_gp-1:0]   rpc_args_o
+   , output logic [5:0][dpath_width_gp-1:0]   rpc_args_o
 
    // CSR 0x802 remote register write into another hardware thread context
    , input                                    rpush_w_v_i
@@ -297,11 +303,20 @@ module bp_be_scheduler
         $error("%m: CSR802 integer remote write collides with ordinary writeback");
       if (rpush_fp_w_v_i && fwb_pkt_cast_i.frd_w_v)
         $error("%m: CSR802 FP remote write collides with ordinary writeback");
+      if (rpc_install_v_i
+          && (iwb_pkt_cast_i.ird_w_v | rpush_w_v_i
+              | context_cache_line_w_v_i))
+        $error("%m: protected-RPC line write collision: rpc_tid=%0d line=%0d mask=%h iwb_v=%0b iwb_tid=%0d iwb_rd=%0d iwb_data=%h rpush_v=%0b context_v=%0b",
+               rpc_install_thread_id_i, rpc_install_line_index_i,
+               rpc_install_w_mask_i, iwb_pkt_cast_i.ird_w_v,
+               iwb_pkt_cast_i.thread_id, iwb_pkt_cast_i.rd_addr,
+               iwb_pkt_cast_i.rd_data, rpush_w_v_i,
+               context_cache_line_w_v_i);
     end
 `endif
   assign context_cache_scan_r_data_o = {irf_rs2, irf_rs1};
   logic [15:0][dpath_width_gp-1:0] rpc_line_r_data_lo;
-  logic [3:0][dpath_width_gp-1:0] rpc_args_r;
+  logic [5:0][dpath_width_gp-1:0] rpc_args_r;
   assign rpc_args_o = rpc_args_r;
 
   bp_be_regfile_mt
@@ -345,6 +360,7 @@ module bp_be_scheduler
      ,.context_line_r_data_o(rpc_line_r_data_lo)
      ,.rpc_w_v_i(rpc_install_v_i)
      ,.rpc_thread_id_i(rpc_install_thread_id_i)
+     ,.rpc_line_index_i(rpc_install_line_index_i)
      ,.rpc_w_mask_i(rpc_install_w_mask_i)
      ,.rpc_w_data_i(rpc_install_w_data_i)
 
@@ -389,12 +405,13 @@ module bp_be_scheduler
   assign fp_rpush_reg_li = context_cache_fp_scan_w_v_i[0] ? context_cache_fp_scan_w_addr_i[0] : rpush_reg_i;
   assign fp_rpush_data_li = context_cache_fp_scan_w_v_i[0] ? context_cache_fp_scan_w_data_i[0] : rpush_data_i;
   assign context_cache_fp_scan_r_data_o = {frf_rs2, frf_rs1};
-  bp_be_regfile_mt
-  // Nonresident FP copying is disabled in the GPR-only context-cache design.
-  // Keep the ordinary FP write/rpush port, but do not pay for the unreachable
-  // second restore-only write port on FPGA.
-  #(.bp_params_p(bp_params_p), .read_ports_p(3), .zero_x0_p(0), .data_width_p($bits(bp_be_fp_reg_s)), .write_ports_p(1))
-   fp_regfile
+  if (|fpu_support_p) begin : fp_regfile_gen
+    bp_be_regfile_mt
+    // Nonresident FP copying is disabled in the GPR-only context-cache design.
+    // Keep the ordinary FP write/rpush port, but do not pay for the unreachable
+    // second restore-only write port on FPGA.
+    #(.bp_params_p(bp_params_p), .read_ports_p(3), .zero_x0_p(0), .data_width_p($bits(bp_be_fp_reg_s)), .write_ports_p(1))
+     fp_regfile
     (.clk_i(clk_i)
      ,.reset_i(reset_i)
 
@@ -426,14 +443,20 @@ module bp_be_scheduler
      ,.context_line_r_data_o()
      ,.rpc_w_v_i(1'b0)
      ,.rpc_thread_id_i('0)
+     ,.rpc_line_index_i('0)
      ,.rpc_w_mask_i('0)
      ,.rpc_w_data_i('0)
 
      ,.rs_r_v_i(fp_rs_r_v_li)
      ,.rs_thread_id_i(fp_rs_thread_id_li)
      ,.rs_addr_i(fp_rs_addr_li)
-     ,.rs_data_o({frf_rs3, frf_rs2, frf_rs1})
-     );
+       ,.rs_data_o({frf_rs3, frf_rs2, frf_rs1})
+       );
+  end else begin : no_fp_regfile_gen
+    assign frf_rs1 = '0;
+    assign frf_rs2 = '0;
+    assign frf_rs3 = '0;
+  end
 
   bp_be_decode_s fe_exc_decode_li;
   rv64_instr_fmatype_s fe_exc_instr_li;
@@ -472,9 +495,27 @@ module bp_be_scheduler
     & (issue_pkt_cast_o.instr.t.itype.imm12 == 12'h809);
   wire issue_rpc_call_v = issue_rpc_call_candidate_v
                           & rpc_call_ready_i
-                          & (irf_rs1 == dpath_width_gp'(1));
+                          & (irf_rs1 == rpc_token_i)
+                          & (rpc_line_r_data_lo[15][dpath_width_gp-1:8] == '0)
+                          & (rpc_line_r_data_lo[15][7:0] <= rpc_request_words_i);
   wire issue_rpc_return_v = issue_rpc_return_candidate_v & rpc_return_ready_i;
   wire issue_ctxtsw_v = issue_regular_ctxtsw_v | issue_rpc_call_v | issue_rpc_return_v;
+
+`ifndef SYNTHESIS
+  // A rejected pcall otherwise returns only the architectural NOT_STARTED
+  // outcome. Emit the individual eligibility predicates in RTL simulation so
+  // an integration failure does not require a full waveform capture.
+  always_ff @(posedge clk_i)
+    if (!reset_i && dispatch_pkt_cast_o.v
+        && issue_rpc_call_candidate_v && !issue_rpc_call_v)
+      $display("BP_RPC_CALL_REJECT ready={valid=%0b idle=%0b satp=%0b caller_context=%0b server_resident=%0b} token_match=%0b request_meta=0x%0h request_limit=%0d current_context=%0d caller_context=%0d server_context=%0d",
+               rpc_call_ready_debug_i[4], rpc_call_ready_debug_i[3],
+               rpc_call_ready_debug_i[2], rpc_call_ready_debug_i[1],
+               rpc_call_ready_debug_i[0], (irf_rs1 == rpc_token_i),
+               rpc_line_r_data_lo[15], rpc_request_words_i,
+               current_virtual_context_id_i, rpc_caller_context_i,
+               rpc_server_context_i);
+`endif
 
   wire issue_ctxtsw_imm_v = issue_regular_ctxtsw_v &
     issue_pkt_cast_o.instr inside {`RV64_CSRRWI, `RV64_CSRRSI, `RV64_CSRRCI};
@@ -498,8 +539,8 @@ module bp_be_scheduler
       : irf_rs1[0 +: context_id_width_p];
 
   wire [context_id_width_p-1:0] issue_ctxtsw_target_tid =
-    issue_rpc_call_v ? context_id_width_p'(1)
-    : issue_rpc_return_v ? context_id_width_p'(0)
+    issue_rpc_call_v ? rpc_server_context_i
+    : issue_rpc_return_v ? rpc_caller_context_i
     : issue_ctxtsw_imm_v
       ? context_id_width_p'(issue_pkt_cast_o.instr.t.fmatype.rs1_addr)
       : issue_ctxtsw_register_target_tid;
@@ -510,8 +551,13 @@ module bp_be_scheduler
                                   & ~poison_isd_i
                                   & ~ctxtsw_cancel_drain_li
                                   & issue_ctxtsw_switch_v;
+  // The dispatch edge sets ctxtsw_issue_hold_r, which freezes issue from the
+  // following cycle until the switch commits or is canceled.  Do not feed the
+  // combinational dispatch decision back into FE ready: the issue queue has a
+  // fall-through path, so that feedback forms a real LUT loop on FPGA.  A
+  // same-edge younger enqueue is harmless; it remains frozen under the
+  // registered hold and is flushed by the existing commit/cancel clear.
   wire ctxtsw_queue_hold_li = (ctxtsw_issue_hold_r & ~ctxtsw_commit_accept_li)
-                              | issue_ctxtsw_dispatch_v
                               | (fe_queue_clr_li & ~ctxtsw_commit_accept_li);
 
   assign fe_queue_ready_and_o = (issue_queue_ready_and_lo | ctxtsw_commit_accept_li)
@@ -534,7 +580,7 @@ module bp_be_scheduler
       ctxtsw_issue_hold_r <= 1'b1;
 
   // Keep implicit operands beside the scheduler instead of widening every
-  // dispatch and reservation stage by four data words. A pending switch token
+  // dispatch and reservation stage by six data words. A pending switch token
   // prevents another switch from replacing them before top-level capture.
   always_ff @(posedge clk_i)
     if (reset_i)
@@ -544,6 +590,8 @@ module bp_be_scheduler
       rpc_args_r[1] <= rpc_line_r_data_lo[11];
       rpc_args_r[2] <= rpc_line_r_data_lo[12];
       rpc_args_r[3] <= rpc_line_r_data_lo[13];
+      rpc_args_r[4] <= rpc_line_r_data_lo[14];
+      rpc_args_r[5] <= rpc_line_r_data_lo[15];
     end
 
   always_ff @(posedge clk_i)

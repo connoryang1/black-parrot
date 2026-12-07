@@ -60,6 +60,15 @@ module bp_be_csr
    , input                                   csr_context_restore_reset_i
    , input [csr_context_width_lp-1:0]        csr_context_restore_data_i
    , input [vaddr_width_p-1:0]               csr_context_restore_npc_i
+   // Privileged protected-RPC construction of an inactive server bank.
+   , input                                   rpc_context_prepare_i
+   , input [dword_width_gp-1:0]              rpc_context_prepare_satp_i
+   , input [vaddr_width_p-1:0]               rpc_context_prepare_entry_i
+   , input                                   rpc_fault_recovery_i
+   , output logic                            rpc_fault_unwind_o
+   , output logic [3:0]                      rpc_fault_cause_o
+   , output logic [vaddr_width_p-1:0]        rpc_fault_pc_o
+   , output logic [dword_width_gp-1:0]       rpc_fault_tval_o
    , output logic [csr_context_width_lp-1:0] csr_context_save_data_o
 
    // Bootstrap: write a target NPC for a virtual context (CSR 0x801)
@@ -117,6 +126,15 @@ module bp_be_csr
    , output logic [8:0]                      icache_prefix_count_o
    , output logic                            icache_prefix_trigger_v_o
    , output logic                            icache_prefix_clear_v_o
+
+   // Core-wide M-mode protected-RPC descriptor control. The multi-threaded
+   // CSR wrapper owns the storage; every physical CSR bank observes the same
+   // data/status readback.
+   , input [dword_width_gp-1:0]              rpc_m_data_i
+   , input [dword_width_gp-1:0]              rpc_m_control_status_i
+   , input [dword_width_gp-1:0]              rpc_call_token_i
+   , input                                   rpc_descriptor_valid_i
+   , input [dword_width_gp-1:0]              rpc_descriptor_token_i
    );
 
   // Declare parameterizable structs
@@ -347,6 +365,19 @@ module bp_be_csr
      ,.v_o(exception_ecode_v_li)
      );
 
+  // Version-2 protected RPC converts a precise server exception into an
+  // atomic caller unwind instead of entering the server's trap state.
+  wire rpc_fault_unwind_li = rpc_fault_recovery_i
+                             & exception_ecode_v_li
+                             & ~is_debug_mode;
+  assign rpc_fault_unwind_o = rpc_fault_unwind_li;
+  assign rpc_fault_cause_o = exception_ecode_li;
+  assign rpc_fault_pc_o = apc_r;
+  assign rpc_fault_tval_o = (exception_ecode_li == 4'd2)
+                            ? dword_width_gp'(retire_pkt_cast_i.instr)
+                            : dword_width_gp'(`BSG_SIGN_EXTEND(
+                                retire_pkt_cast_i.vaddr, dword_width_gp));
+
   wire d_interrupt_icode_v_li = debug_irq_i;
 
   logic [3:0] m_interrupt_icode_li, s_interrupt_icode_li;
@@ -446,6 +477,7 @@ module bp_be_csr
   // so a newly installed virtual context cannot inherit its victim's PC.
   assign apc_n = (enter_debug | cfg_bus_cast_i.freeze)
                  ? debug_halt_pc
+                 : rpc_context_prepare_i ? rpc_context_prepare_entry_i
                  : csr_context_restore_v_i ? csr_context_restore_npc_i : core_npc;
 
   // An inactive resident NPC reseed changes only stored bookkeeping. Keep it
@@ -558,7 +590,13 @@ module bp_be_csr
         12'h807:  // Selected trace record
           csr_data_lo = legacy_context_access_li ? miss_trace_data_i : '0;
         12'h808:  // Protected call capability operand / status
-          csr_data_lo = '0;
+          // An accepted call overwrites a4 with COMPLETED on protected return.
+          // A matching live descriptor that is temporarily ineligible retires
+          // with NOT_STARTED. No live descriptor or a mismatched generation
+          // is terminal for this token and therefore returns REVOKED.
+          csr_data_lo = dword_width_gp'(
+            (!rpc_descriptor_valid_i
+             || (rpc_call_token_i != rpc_descriptor_token_i)) ? 2 : 1);
         12'h809:  // Protected return result operand / status
           csr_data_lo = '0;
         12'h7c0:  // M-mode physical I-cache replay enqueue/status
@@ -567,6 +605,10 @@ module bp_be_csr
           csr_data_lo = '0;
         12'h7c2:  // M-mode shared-prefix length/control
           csr_data_lo = is_m_mode ? icache_prefix_status_i : '0;
+        12'h7c3:  // M-mode protected-RPC staging data
+          csr_data_lo = is_m_mode ? rpc_m_data_i : '0;
+        12'h7c4:  // M-mode protected-RPC control status
+          csr_data_lo = is_m_mode ? rpc_m_control_status_i : '0;
         12'h5c0:  // S-mode shared-prefix trigger/status
           csr_data_lo = icache_prefix_status_i;
         {`CSR_ADDR_GLOBAL_CYCLE}:  // Read-only, core-wide physical cycle counter
@@ -700,7 +742,7 @@ module bp_be_csr
               interrupt_v_lo        = 1'b1;
             end
         end
-      else if (exception_ecode_v_li)
+      else if (exception_ecode_v_li & ~rpc_fault_unwind_li)
         begin
           if (is_debug_mode)
             begin
@@ -885,6 +927,43 @@ module bp_be_csr
         end
       end
 
+      // A protected server is constructed from a known-clean architectural
+      // image rather than cloned from the M-mode installer. Keep interrupts
+      // disabled; version 1 admits only bounded, prefaulted services and does
+      // not yet define an interrupt or synchronous-fault continuation path.
+      if (rpc_context_prepare_i) begin
+        priv_mode_n = `PRIV_MODE_U;
+        fcsr_li = '0;
+
+        stvec_li = '0;
+        scounteren_li = '0;
+        sscratch_li = '0;
+        sepc_li = '0;
+        scause_li = '0;
+        stval_li = '0;
+        satp_li = rpc_context_prepare_satp_i;
+
+        mstatus_li = '0;
+        medeleg_li = '0;
+        mideleg_li = '0;
+        mie_li = '0;
+        mtvec_li = '0;
+        mcounteren_li = '0;
+        mscratch_li = '0;
+        mepc_li = '0;
+        mcause_li = '0;
+        mtval_li = '0;
+        mip_li = '0;
+        mcycle_li = '0;
+        minstret_li = '0;
+        mcountinhibit_li = '0;
+
+        dcsr_li = '0;
+        dpc_li = '0;
+        dscratch0_li = '0;
+        dscratch1_li = '0;
+      end
+
       satp_li.asid = satp_li.asid & satp_asid_mask_lp;
     end
 
@@ -943,7 +1022,8 @@ module bp_be_csr
   assign commit_pkt_cast_o.wfi               = retire_pkt_cast_i.special.wfi;
   assign commit_pkt_cast_o.eret              = ret_v;
   assign commit_pkt_cast_o.csrw              = csr_w_v_li & ~ctxt_csr_addr_li;
-  assign commit_pkt_cast_o.ctxtsw            = retire_pkt_cast_i.instret & retire_ctxtsw_v_i;
+  assign commit_pkt_cast_o.ctxtsw            = (retire_pkt_cast_i.instret & retire_ctxtsw_v_i)
+                                               | rpc_fault_unwind_li;
   assign commit_pkt_cast_o.resume            = retire_pkt_cast_i.exception.resume;
   assign commit_pkt_cast_o.itlb_miss         = retire_pkt_cast_i.exception.itlb_miss;
   assign commit_pkt_cast_o.icache_miss       = retire_pkt_cast_i.exception.icache_miss;
