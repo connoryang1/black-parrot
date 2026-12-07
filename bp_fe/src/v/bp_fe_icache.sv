@@ -466,7 +466,8 @@ module bp_fe_icache
 
   // Kernel-way reservation baseline (BP_ICACHE_KWAYS = K, 0 < K < assoc_p):
   // a demand fill of a line in the kernel image's physical range
-  // [BP_ICACHE_KLO_MB, BP_ICACHE_KHI_MB) MiB may use only ways [0, K); any
+  // [BP_ICACHE_KLO_MB, BP_ICACHE_KHI_MB) MiB (kernel text only: the freed init
+  // section above it is reused for user pages) may use only ways [0, K); any
   // other line only ways [K, assoc_p). A static way partition, the usual
   // alternative to replay for keeping kernel code resident. Hits are unchanged.
 `ifdef BP_ICACHE_KWAYS
@@ -474,7 +475,7 @@ module bp_fe_icache
 `define BP_ICACHE_KLO_MB 2050
 `endif
 `ifndef BP_ICACHE_KHI_MB
-`define BP_ICACHE_KHI_MB 2074
+`define BP_ICACHE_KHI_MB 2059
 `endif
   wire [paddr_width_p-21:0] paddr_tv_mb = paddr_tv_r[paddr_width_p-1:20];
   wire kline_tv = (paddr_tv_mb >= (paddr_width_p-20)'(`BP_ICACHE_KLO_MB))
