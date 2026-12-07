@@ -199,6 +199,33 @@ module bp_unicore_lite
   logic [hwrec_i_idx_w_lp-1:0] hwrec_i_index;
   logic [hwrec_i_cnt_w_lp-1:0] hwrec_i_count;
   logic [paddr_width_p-1:0] hwrec_d_paddr, hwrec_i_paddr;
+  // Per-thread user-code ranges (BP_REPLAY_HWREC_UCODE, needs BP_REPLAY_HWREC
+  // and BP_IPREFIX_ENTRIES=1024). The shared kernel-code table keeps the low
+  // half; user slot t (D slot 0/1, i.e. the thread whose switch-in fires that
+  // slot) owns 256 entries at 512+256t. Slot t learns once, on its
+  // (hwrec_learn_at_lp+1)th D trigger: the window records the user-mode
+  // (priv 0) instruction misses until a D trigger of another slot (the
+  // thread's next futex/pipe wakeup of its partner) or until full; a further
+  // trigger of the same slot restarts it (the wakeup trigger precedes the
+  // switch-in one). Each later slot-t trigger queues a replay of that range
+  // behind any kernel-code replay; a kernel-code trigger preempts a running
+  // user-code replay and requeues it.
+`ifdef BP_REPLAY_HWREC_UCODE
+  localparam bit ucode_lp = 1'b1;
+`else
+  localparam bit ucode_lp = 1'b0;
+`endif
+  localparam int kt_els_lp = ucode_lp ? iprefix_entries_p/2 : iprefix_entries_p;
+  localparam int ut_els_lp = 256;
+  localparam int ut_w_lp = $clog2(ut_els_lp+1);
+  logic hwrec_u_entry_v;
+  logic [hwrec_i_idx_w_lp-1:0] hwrec_u_index;
+  logic u_go, u_go_slot, u_active_r;
+  logic [ut_w_lp-1:0] u_go_cnt;
+  initial assert (~ucode_lp || iprefix_entries_p == 1024)
+    else $error("BP_REPLAY_HWREC_UCODE needs BP_IPREFIX_ENTRIES=1024");
+  wire k_itrig = icache_prefix_trigger_v_lo | dcache_replay_follow_trigger_lo;
+  wire i_busy = icache_prefix_status_lo[1];
 `ifdef BP_REPLAY_HWREC
   localparam int line_lsb_lp = $clog2(dcache_block_width_p/8);
   localparam int iline_lsb_lp = $clog2(icache_block_width_p/8);
@@ -390,7 +417,7 @@ module bp_unicore_lite
   logic [paddr_width_p-iline_lsb_lp-1:0] i_last_r;
   logic [12:0] urun_r;
   logic long_urun_r;
-  wire i_full = i_rec_v_r & (i_rec_idx_r == hwrec_i_cnt_w_lp'(iprefix_entries_p));
+  wire i_full = i_rec_v_r & (i_rec_idx_r == hwrec_i_cnt_w_lp'(kt_els_lp));
   // Close at the first user fetch after two D triggers (the woken partner
   // returning to user mode), so later kernel activity in the partner's turn
   // (timer ticks, faults) stays out; an I trigger also closes (bare metal).
@@ -585,9 +612,81 @@ module bp_unicore_lite
     dpres_wd_r <= dpres_wd_n;
     dseen_wd_r <= dseen_wd_n;
   end
+
+  // User-code recorder (BP_REPLAY_HWREC_UCODE); see the comment at its ports.
+  wire u_miss_n = icache_req_v_lo & icache_req_yumi_li
+    & (icache_req_lo.msg_type == e_miss_load) & (fetch_priv_lo == 2'b00);
+  logic u_miss_r;
+  always_ff @(posedge posedge_clk)
+    u_miss_r <= ~reset_i & ucode_lp & u_miss_n;
+  logic [1:0] u_tcnt_r [2];
+  logic [ut_w_lp-1:0] u_cnt_r [2];
+  logic u_rec_v_r, u_slot_r, u_pend_r, u_pslot_r, u_go_r;
+  logic [ut_w_lp-1:0] u_idx_r;
+  logic [paddr_width_p-iline_lsb_lp-1:0] u_last_r;
+  wire u_dtrig = ucode_lp & d_trig & ~d_tslot[1];
+  wire u_t = d_tslot[0];
+  wire u_full = u_rec_v_r & (u_idx_r == ut_w_lp'(ut_els_lp));
+  wire u_close = u_rec_v_r & ((d_trig & (d_tslot != {1'b0, u_slot_r})) | u_full);
+  wire u_restart = u_rec_v_r & ~u_close & u_dtrig & (u_t == u_slot_r);
+  wire u_open = u_dtrig & (u_tcnt_r[u_t] == 2'(hwrec_learn_at_lp));
+  wire u_rec = u_rec_v_r & ~u_close & ~u_restart & u_miss_r & (i_line != u_last_r);
+  wire u_relearn = ucode_lp & d_relearn & ~dcache_replay_payload_lo[1];
+  assign hwrec_u_entry_v = u_rec;
+  assign hwrec_u_index = hwrec_i_idx_w_lp'({1'b1, u_slot_r, u_idx_r[0+:ut_w_lp-1]});
+  assign u_go = u_pend_r & ~i_busy & ~k_itrig;
+  assign u_go_slot = u_pslot_r;
+  assign u_go_cnt = u_cnt_r[u_pslot_r];
+  always_ff @(posedge posedge_clk)
+    if (reset_i) begin
+      u_tcnt_r[0] <= '0; u_tcnt_r[1] <= '0;
+      u_cnt_r[0] <= '0; u_cnt_r[1] <= '0;
+      u_rec_v_r <= 1'b0; u_slot_r <= 1'b0; u_idx_r <= '0; u_last_r <= '0;
+      u_pend_r <= 1'b0; u_pslot_r <= 1'b0; u_active_r <= 1'b0; u_go_r <= 1'b0;
+    end else begin
+      if (u_close) begin
+        u_rec_v_r <= 1'b0;
+        // an empty window (no user run before the closing trigger) retries
+        if (u_idx_r != '0)
+          u_cnt_r[u_slot_r] <= u_idx_r;
+        else
+          u_tcnt_r[u_slot_r] <= 2'(hwrec_learn_at_lp);
+      end
+      if (u_open | u_restart) begin
+        u_rec_v_r <= 1'b1;
+        u_slot_r <= u_t;
+        u_idx_r <= '0;
+        u_last_r <= '1;
+      end else if (u_rec) begin
+        u_idx_r <= u_idx_r + 1'b1;
+        u_last_r <= i_line;
+      end
+      if (u_dtrig & (u_tcnt_r[u_t] != 2'(hwrec_learn_at_lp+1)))
+        u_tcnt_r[u_t] <= u_tcnt_r[u_t] + 1'b1;
+      if (u_relearn) begin
+        u_tcnt_r[dcache_replay_payload_lo[0]] <= '0;
+        u_cnt_r[dcache_replay_payload_lo[0]] <= '0;
+      end
+      // replay queue: one pending range; a kernel trigger preempts and requeues
+      u_go_r <= u_go;
+      u_active_r <= u_go | (u_active_r & (i_busy | u_go_r) & ~k_itrig);
+      if (u_dtrig & (u_cnt_r[u_t] != '0)) begin
+        u_pend_r <= 1'b1;
+        u_pslot_r <= u_t;
+      end else if (k_itrig & u_active_r)
+        u_pend_r <= 1'b1;
+      else if (u_go)
+        u_pend_r <= 1'b0;
+    end
   // A counter-clear write (bit 63) must not overwrite a learned slot.
   assign sw_dconfig_v = dcache_replay_config_v_lo & ~dcache_replay_payload_lo[63] & ~dcache_replay_payload_lo[62];
 `else
+  assign hwrec_u_entry_v = 1'b0;
+  assign hwrec_u_index = '0;
+  assign u_go = 1'b0;
+  assign u_go_slot = 1'b0;
+  assign u_go_cnt = '0;
+  assign u_active_r = 1'b0;
   assign sw_dconfig_v = dcache_replay_config_v_lo;
   assign hwrec_d_entry_v = 1'b0;
   assign hwrec_d_slot = '0;
@@ -921,19 +1020,23 @@ module bp_unicore_lite
      ,.direct_v_i(icache_replay_v_lo)
      ,.direct_paddr_i(icache_replay_paddr_lo)
      ,.direct_ready_o(icache_replay_direct_ready_lo)
-     ,.entry_write_v_i(icache_prefix_entry_v_lo | hwrec_i_entry_v)
-     ,.entry_write_index_i(hwrec_i_entry_v ? hwrec_i_index : icache_prefix_entry_index_lo[0+:$clog2(iprefix_entries_p)])
-     ,.entry_write_paddr_i(hwrec_i_entry_v ? hwrec_i_paddr : icache_prefix_entry_paddr_lo)
+     ,.entry_write_v_i(icache_prefix_entry_v_lo | hwrec_i_entry_v | hwrec_u_entry_v)
+     ,.entry_write_index_i(hwrec_i_entry_v ? hwrec_i_index : hwrec_u_entry_v ? hwrec_u_index
+                           : $clog2(iprefix_entries_p)'(icache_prefix_entry_index_lo))
+     ,.entry_write_paddr_i((hwrec_i_entry_v | hwrec_u_entry_v) ? hwrec_i_paddr : icache_prefix_entry_paddr_lo)
      ,.count_write_v_i(icache_prefix_count_v_lo | hwrec_i_count_v)
-     ,.count_i(hwrec_i_count_v ? hwrec_i_count : icache_prefix_count_lo[0+:$clog2(iprefix_entries_p+1)])
+     ,.count_i(hwrec_i_count_v ? hwrec_i_count : $clog2(iprefix_entries_p+1)'(icache_prefix_count_lo))
      ,.clear_counters_i(icache_prefix_clear_v_lo)
-     ,.trigger_v_i(icache_prefix_trigger_v_lo
-                   | dcache_replay_follow_trigger_lo)
-     ,.trigger_range_v_i(icache_prefix_trigger_v_lo
+     ,.trigger_v_i(k_itrig | u_go)
+     ,.trigger_range_v_i(u_go | (icache_prefix_trigger_v_lo
                          & ~dcache_replay_follow_trigger_lo
-                         & icache_prefix_trigger_range_v_lo)
-     ,.trigger_start_i(icache_prefix_trigger_start_lo[0+:$clog2(iprefix_entries_p)])
-     ,.trigger_count_i(icache_prefix_trigger_count_lo[0+:$clog2(iprefix_entries_p+1)])
+                         & icache_prefix_trigger_range_v_lo))
+     ,.trigger_start_i(u_go ? $clog2(iprefix_entries_p)'({1'b1, u_go_slot, 8'b0})
+                       : $clog2(iprefix_entries_p)'(icache_prefix_trigger_start_lo))
+     ,.trigger_count_i(u_go ? $clog2(iprefix_entries_p+1)'(u_go_cnt)
+                       : $clog2(iprefix_entries_p+1)'(icache_prefix_trigger_count_lo))
+     ,.trigger_abs_i(u_go)
+     ,.trigger_preempt_i(k_itrig & u_active_r)
      ,.resident_query_v_o(icache_replay_query_v_lo)
      ,.resident_query_paddr_o(icache_replay_query_paddr_lo)
      ,.resident_i(icache_replay_query_hit_li)
@@ -1086,9 +1189,11 @@ module bp_unicore_lite
      ,.replay_accepted_i(dcache_replay_accepted_li)
      ,.downstream_outstanding_i(dcache_prefetch_outstanding_status_lo)
      ,.downstream_complete_i(dcache_prefetch_complete_status_lo)
-     ,.follow_ready_i(~icache_prefix_status_lo[1])
+     // A follow may preempt a user-code replay (UCODE). The configured-count
+     // field starts at bit 4 and is clog2(entries+1) wide.
+     ,.follow_ready_i(~icache_prefix_status_lo[1] | u_active_r)
      ,.follow_active_i(icache_prefix_status_lo[1])
-     ,.follow_configured_i(|icache_prefix_status_lo[12:4])
+     ,.follow_configured_i(|icache_prefix_status_lo[4+:$clog2(iprefix_entries_p+1)])
      ,.follow_trigger_o(dcache_replay_follow_trigger_lo)
      ,.clear_counters_i(dcache_replay_config_v_lo
                         & dcache_replay_payload_lo[dword_width_gp-1])

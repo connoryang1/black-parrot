@@ -26,6 +26,13 @@ module bp_icache_replay_ctrl
    , input                              trigger_range_v_i
    , input [index_width_lp-1:0]         trigger_start_i
    , input [count_width_lp-1:0]         trigger_count_i
+   // Per-thread user-code ranges (BP_REPLAY_HWREC_UCODE) live above the
+   // kernel table: an absolute range is checked against the table size, not
+   // the published kernel count. A preempting trigger restarts a running
+   // replay at its own range instead of being dropped (a kernel-code trigger
+   // must not wait behind a user-code replay).
+   , input                              trigger_abs_i
+   , input                              trigger_preempt_i
 
    // Completed advisory-buffer residency query. A prefix entry spends one
    // cycle here before it may enter the UCE, so already-complete lines do not
@@ -43,7 +50,7 @@ module bp_icache_replay_ctrl
    );
 
   logic [paddr_width_p-1:0] prefix_mem [0:els_p-1];
-  logic [count_width_lp-1:0] count_r, fetch_index_r, fetch_end_r;
+  logic [count_width_lp-1:0] count_r, fetch_index_r, fetch_end_r, fetch_start_r;
   logic [index_width_lp-1:0] read_index_r;
   logic [paddr_width_p-1:0] entry_paddr_r;
   logic busy_r, read_pending_r, entry_valid_r, resident_query_pending_r;
@@ -58,7 +65,8 @@ module bp_icache_replay_ctrl
     {{(count_width_lp+1-index_width_lp){1'b0}}, trigger_start_i}
     + {1'b0, trigger_count_i};
   wire trigger_range_valid = (trigger_count_i != '0)
-    & (trigger_end <= {1'b0, count_r});
+    & (trigger_abs_i ? (trigger_end <= (count_width_lp+1)'(els_p))
+                     : (trigger_end <= {1'b0, count_r}));
 
   wire prefix_accept = entry_valid_r & ~resident_query_pending_r
     & replay_ready_i & ~direct_v_i;
@@ -91,13 +99,15 @@ module bp_icache_replay_ctrl
   always_ff @(posedge clk_i) begin
     // Entries past the range being replayed may be written while it runs
     // (hardware append learning records residual misses during a replay).
-    if (entry_write_v_i & (~busy_r | ({1'b0, entry_write_index_i} >= fetch_end_r)))
+    if (entry_write_v_i & (~busy_r | ({1'b0, entry_write_index_i} >= fetch_end_r)
+                           | ({1'b0, entry_write_index_i} < fetch_start_r)))
       prefix_mem[entry_write_index_i] <= entry_write_paddr_i;
 
     if (reset_i) begin
       count_r <= '0;
       fetch_index_r <= '0;
       fetch_end_r <= '0;
+      fetch_start_r <= '0;
       read_index_r <= '0;
       entry_paddr_r <= '0;
       busy_r <= 1'b0;
@@ -119,23 +129,6 @@ module bp_icache_replay_ctrl
         trigger_count_r <= '0;
         dropped_trigger_count_r <= '0;
         resident_drop_count_r <= '0;
-      end
-
-      if (trigger_v_i) begin
-        if (~busy_r & (count_r != '0)
-            & (~trigger_range_v_i | trigger_range_valid)) begin
-          busy_r <= 1'b1;
-          fetch_index_r <= trigger_range_v_i
-            ? {1'b0, trigger_start_i} : '0;
-          fetch_end_r <= trigger_range_v_i
-            ? trigger_end[count_width_lp-1:0] : count_r;
-          read_pending_r <= 1'b0;
-          entry_valid_r <= 1'b0;
-          resident_query_pending_r <= 1'b0;
-          if (~clear_counters_i & ~&trigger_count_r)
-            trigger_count_r <= trigger_count_r + 1'b1;
-        end else if (~clear_counters_i & ~&dropped_trigger_count_r)
-          dropped_trigger_count_r <= dropped_trigger_count_r + 1'b1;
       end
 
       if (start_read) begin
@@ -169,12 +162,34 @@ module bp_icache_replay_ctrl
         if ((fetch_index_r >= fetch_end_r) & ~read_pending_r)
           busy_r <= 1'b0;
       end
+
+      // Last, so a (preempting) trigger overrides this cycle's read/accept updates.
+      if (trigger_v_i) begin
+        if ((~busy_r | trigger_preempt_i) & (trigger_abs_i | (count_r != '0))
+            & (~trigger_range_v_i | trigger_range_valid)) begin
+          busy_r <= 1'b1;
+          fetch_index_r <= trigger_range_v_i
+            ? {1'b0, trigger_start_i} : '0;
+          fetch_start_r <= trigger_range_v_i
+            ? {1'b0, trigger_start_i} : '0;
+          fetch_end_r <= trigger_range_v_i
+            ? trigger_end[count_width_lp-1:0] : count_r;
+          read_pending_r <= 1'b0;
+          entry_valid_r <= 1'b0;
+          resident_query_pending_r <= 1'b0;
+          if (~clear_counters_i & ~&trigger_count_r)
+            trigger_count_r <= trigger_count_r + 1'b1;
+        end else if (~clear_counters_i & ~&dropped_trigger_count_r)
+          dropped_trigger_count_r <= dropped_trigger_count_r + 1'b1;
+      end
     end
   end
 
   initial begin
-    assert (els_p == 256 || els_p == 512)
-      else $error("shared I-cache replay CSR encoding supports 256 or 512 entries");
+    // 1024 entries are for BP_REPLAY_HWREC_UCODE: the kernel table is the low
+    // 512 (reachable by the M-mode CSR fields), the user-code ranges the rest.
+    assert (els_p == 256 || els_p == 512 || els_p == 1024)
+      else $error("shared I-cache replay CSR encoding supports 256, 512 or 1024 entries");
     assert (paddr_width_p <= 64 - index_width_lp)
       else $error("shared I-cache replay entry does not fit one CSR payload");
   end
