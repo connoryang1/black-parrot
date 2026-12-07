@@ -65,6 +65,7 @@ module bp_be_csr
    , input [dword_width_gp-1:0]              rpc_context_prepare_satp_i
    , input [vaddr_width_p-1:0]               rpc_context_prepare_entry_i
    , input                                   rpc_fault_recovery_i
+   , input                                   rpc_budget_expired_i
    , output logic                            rpc_fault_unwind_o
    , output logic [3:0]                      rpc_fault_cause_o
    , output logic [vaddr_width_p-1:0]        rpc_fault_pc_o
@@ -367,13 +368,21 @@ module bp_be_csr
 
   // Version-2 protected RPC converts a precise server exception into an
   // atomic caller unwind instead of entering the server's trap state.
+  // An expired call budget is injected like an interrupt (precise, at an
+  // instruction boundary) but always unwinds instead of trapping. Cause 10
+  // is reserved in RISC-V, so it cannot collide with a real exception.
+  wire rpc_budget_unwind_li = rpc_fault_recovery_i
+                              & rpc_budget_expired_i
+                              & retire_pkt_cast_i.exception._interrupt
+                              & ~is_debug_mode;
   wire rpc_fault_unwind_li = rpc_fault_recovery_i
-                             & exception_ecode_v_li
-                             & ~is_debug_mode;
+                             & ((exception_ecode_v_li & ~is_debug_mode)
+                                | rpc_budget_unwind_li);
   assign rpc_fault_unwind_o = rpc_fault_unwind_li;
-  assign rpc_fault_cause_o = exception_ecode_li;
+  assign rpc_fault_cause_o = rpc_budget_unwind_li ? 4'd10 : exception_ecode_li;
   assign rpc_fault_pc_o = apc_r;
-  assign rpc_fault_tval_o = (exception_ecode_li == 4'd2)
+  assign rpc_fault_tval_o = rpc_budget_unwind_li ? '0
+                            : (exception_ecode_li == 4'd2)
                             ? dword_width_gp'(retire_pkt_cast_i.instr)
                             : dword_width_gp'(`BSG_SIGN_EXTEND(
                                 retire_pkt_cast_i.vaddr, dword_width_gp));
@@ -711,7 +720,11 @@ module bp_be_csr
 
       if (retire_pkt_cast_i.exception._interrupt)
         begin
-          if (m_interrupt_icode_v_li & mgie)
+          if (rpc_budget_unwind_li)
+            begin
+              // Unwound by the protected-call fault path; no trap state.
+            end
+          else if (m_interrupt_icode_v_li & mgie)
             begin
               priv_mode_n          = `PRIV_MODE_M;
 
@@ -967,8 +980,9 @@ module bp_be_csr
       satp_li.asid = satp_li.asid & satp_asid_mask_lp;
     end
 
-  assign irq_pending_o = (~dcsr_lo.step | dcsr_lo.stepie)
-    & ((d_interrupt_icode_v_li & dgie) | (m_interrupt_icode_v_li & mgie) | (s_interrupt_icode_v_li & sgie));
+  assign irq_pending_o = ((~dcsr_lo.step | dcsr_lo.stepie)
+    & ((d_interrupt_icode_v_li & dgie) | (m_interrupt_icode_v_li & mgie) | (s_interrupt_icode_v_li & sgie)))
+    | (rpc_fault_recovery_i & rpc_budget_expired_i & ~is_debug_mode);
 
   // The supervisor external interrupt line does not impact the supervisor software interrupt bit of MIP.
   // However, software read operations return as if it does. bit 9 is supervisor software interrupt

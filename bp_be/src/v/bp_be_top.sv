@@ -648,6 +648,12 @@ module bp_be_top
   wire [7:0] rpc_request_words_li = rpc_descriptor_config_lo[7:0];
   wire [7:0] rpc_reply_words_li = rpc_descriptor_config_lo[15:8];
   wire rpc_fault_completion_li = rpc_descriptor_config_lo[48];
+  // Optional call budget (fault-completion descriptors only): config[63:50]
+  // in units of 256 cycles. When it expires the server is unwound through
+  // the synchronous-fault path, so a stuck service cannot hold the core.
+  wire [13:0] rpc_budget_units_li = rpc_descriptor_config_lo[63:50];
+  logic [21:0] rpc_budget_r;
+  logic rpc_budget_expired_li;
   wire [vaddr_width_p-1:0] rpc_entry_li =
     rpc_descriptor_server_entry_lo[0 +: vaddr_width_p];
   logic rpc_prepare_target_resident_v_li;
@@ -938,6 +944,18 @@ module bp_be_top
       end
     end
   end
+
+  always_ff @(posedge clk_i) begin
+    if (reset_i)
+      rpc_budget_r <= '0;
+    else if (commit_pkt.ctxtsw & pending_rpc_call_v_r)
+      rpc_budget_r <= {rpc_budget_units_li, 8'b0};
+    else if (rpc_active_r && (rpc_budget_r != '0))
+      rpc_budget_r <= rpc_budget_r - 1'b1;
+  end
+  assign rpc_budget_expired_li = rpc_active_r & rpc_fault_completion_li
+                                 & (rpc_budget_units_li != '0)
+                                 & (rpc_budget_r == '0);
 
   // The return continuation and descriptor entry never reside in either
   // untrusted context. They become architectural only with the matching
@@ -1794,6 +1812,7 @@ module bp_be_top
      ,.icache_prefix_clear_v_o(icache_prefix_clear_v_o)
      ,.rpc_active_i(rpc_active_r)
      ,.rpc_fault_recovery_i(rpc_fault_recovery_enable_li)
+     ,.rpc_budget_expired_i(rpc_budget_expired_li)
      ,.rpc_prepare_ready_i(rpc_prepare_ready_li)
      ,.rpc_prepare_v_o(rpc_prepare_v_lo)
      ,.rpc_prepare_component_o(rpc_prepare_component_lo)

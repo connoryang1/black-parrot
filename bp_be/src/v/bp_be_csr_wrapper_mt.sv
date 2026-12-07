@@ -139,6 +139,7 @@ module bp_be_csr_wrapper_mt
    // accesses mutate this state; publication is atomic at COMMIT.
    , input                                   rpc_active_i
    , input                                   rpc_fault_recovery_i
+   , input                                   rpc_budget_expired_i
    , input                                   rpc_prepare_ready_i
    , output logic                            rpc_prepare_v_o
    , output logic [1:0]                      rpc_prepare_component_o
@@ -279,7 +280,8 @@ module bp_be_csr_wrapper_mt
   wire rpc_staged_config_valid =
     // Bit 48 opts a version-2 descriptor into synchronous-fault completion.
     // Version 1 writes zero, and every higher bit remains reserved.
-    (rpc_staged_config[63:49] == '0)
+    (rpc_staged_config[49] == 1'b0)
+    & ((rpc_staged_config[63:50] == '0) | rpc_staged_config[48])
     & (rpc_staged_config[7:0] <= 8'd4)
     & (rpc_staged_config[15:8] <= 8'd4)
     & (rpc_staged_config[31:16] == 16'd0)
@@ -537,6 +539,7 @@ module bp_be_csr_wrapper_mt
        ,.rpc_context_prepare_satp_i(rpc_context_prepare_satp_i)
        ,.rpc_context_prepare_entry_i(rpc_context_prepare_entry_i)
        ,.rpc_fault_recovery_i(rpc_fault_recovery_i)
+       ,.rpc_budget_expired_i(rpc_budget_expired_i)
        ,.rpc_fault_unwind_o(rpc_fault_unwind_co[i])
        ,.rpc_fault_cause_o(rpc_fault_cause_co[i])
        ,.rpc_fault_pc_o(rpc_fault_pc_co[i])
