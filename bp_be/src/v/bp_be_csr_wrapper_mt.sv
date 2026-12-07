@@ -225,6 +225,13 @@ module bp_be_csr_wrapper_mt
   localparam logic [7:0] rpc_control_read_status_lp = 8'd3;
   localparam logic [7:0] rpc_control_prepare_lp = 8'd4;
   localparam logic [7:0] rpc_control_read_fault_lp = 8'd5;
+  // RETARGET replaces only the caller identity of a live, idle descriptor:
+  // token (field 0), caller SATP (field 1) and caller badge (field 7). The
+  // server image, entry, stack and configuration stay prepared, so the
+  // kernel can multiplex one resident server among several callers (or
+  // park the descriptor while an unbound thread runs) without re-preparing
+  // the server context. M data must hold the current token.
+  localparam logic [7:0] rpc_control_retarget_lp = 8'd6;
   localparam logic [dword_width_gp-1:0] rpc_status_ok_lp = 64'd0;
   localparam logic [dword_width_gp-1:0] rpc_status_stale_lp = 64'd1;
   localparam logic [dword_width_gp-1:0] rpc_status_busy_lp = 64'd2;
@@ -285,6 +292,12 @@ module bp_be_csr_wrapper_mt
     & rpc_staged_user_addresses_valid
     & rpc_staged_config_valid;
   wire rpc_prepare_component_valid = (rpc_control_field <= 8'd2);
+  wire rpc_retarget_staged_valid = rpc_staged_valid_r[0]
+    & rpc_staged_valid_r[1] & rpc_staged_valid_r[7]
+    & (rpc_staged_field_r[0] != '0)
+    & (rpc_staged_field_r[0] != rpc_live_field_r[0])
+    & (rpc_staged_field_r[1][63:60] == 4'd8)
+    & (rpc_staged_field_r[1] != rpc_live_field_r[2]);
   wire rpc_prepare_accept = rpc_control_write_v
     & rpc_control_reserved_zero
     & rpc_control_slot_supported
@@ -387,6 +400,25 @@ module bp_be_csr_wrapper_mt
                 rpc_control_status_r <= rpc_status_busy_lp;
               end else begin
                 rpc_prepared_component_r[rpc_control_field[1:0]] <= 1'b1;
+                rpc_control_status_r <= rpc_status_ok_lp;
+              end
+            end
+            rpc_control_retarget_lp: begin
+              rpc_staged_valid_r <= '0;
+              rpc_prepared_component_r <= '0;
+              if (!rpc_descriptor_valid_r
+                  || (rpc_m_data_r != rpc_live_field_r[0])) begin
+                rpc_control_status_r <= rpc_status_stale_lp;
+              end else if (rpc_active_i) begin
+                rpc_control_status_r <= rpc_status_busy_lp;
+              end else if (rpc_descriptor_faulted_r) begin
+                rpc_control_status_r <= rpc_status_faulted_lp;
+              end else if (!rpc_retarget_staged_valid) begin
+                rpc_control_status_r <= rpc_status_invalid_lp;
+              end else begin
+                rpc_live_field_r[0] <= rpc_staged_field_r[0];
+                rpc_live_field_r[1] <= rpc_staged_field_r[1];
+                rpc_live_field_r[7] <= rpc_staged_field_r[7];
                 rpc_control_status_r <= rpc_status_ok_lp;
               end
             end
