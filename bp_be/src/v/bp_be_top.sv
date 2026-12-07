@@ -74,6 +74,8 @@ module bp_be_top
    , input                                           tag_mem_pkt_v_i
    , input [dcache_tag_mem_pkt_width_lp-1:0]         tag_mem_pkt_i
    , output logic [dcache_tag_info_width_lp-1:0]     tag_mem_o
+   , output logic [dcache_assoc_p*(dcache_tag_info_width_lp+1)-1:0] tag_row_o
+   , input [dcache_block_width_p-1:0]                 fill_line_i
    , output logic                                    tag_mem_pkt_yumi_o
 
    // data_mem
@@ -110,14 +112,14 @@ module bp_be_top
    , output logic [1:0]                      icache_retention_mode_o
    , input [dword_width_gp-1:0]                      icache_prefix_status_i
    , output logic                                    icache_prefix_entry_v_o
-   , output logic [7:0]                              icache_prefix_entry_index_o
+   , output logic [8:0]                              icache_prefix_entry_index_o
    , output logic [paddr_width_p-1:0]                icache_prefix_entry_paddr_o
    , output logic                                    icache_prefix_count_v_o
-   , output logic [8:0]                              icache_prefix_count_o
+   , output logic [9:0]                              icache_prefix_count_o
    , output logic                                    icache_prefix_trigger_v_o
    , output logic                                    icache_prefix_trigger_range_v_o
-   , output logic [7:0]                              icache_prefix_trigger_start_o
-   , output logic [8:0]                              icache_prefix_trigger_count_o
+   , output logic [8:0]                              icache_prefix_trigger_start_o
+   , output logic [9:0]                              icache_prefix_trigger_count_o
    , output logic                                    icache_prefix_clear_v_o
    , input                                           physical_preview_idle_i
    , output logic                                    physical_preview_v_o
@@ -369,6 +371,19 @@ module bp_be_top
     && (ctx_npc_write_virtual_context_id_lo < num_contexts_p)
     && (ctx_npc_write_rebind_lo
         || !virtual_context_csr_valid_r[ctx_npc_write_virtual_context_id_lo]);
+  // BP_ZP_LEAN with one context: no instruction can launch a hardware
+  // context switch (ctxtsw/context cache/RPC paths need a second context),
+  // so the CSR snapshot store and integer context memory (distributed RAM,
+  // ~1.3k LUTs on the xc7z020) are never written or read. Tie them off.
+`ifdef BP_ZP_LEAN
+  localparam bit no_ctx_store_lp = (num_contexts_p == 1) && (num_threads_p == 1);
+`else
+  localparam bit no_ctx_store_lp = 1'b0;
+`endif
+  if (no_ctx_store_lp) begin : no_csr_snapshot
+    assign virtual_context_csr_valid_r = '0;
+    assign virtual_context_csr_read_data_lo = '0;
+  end else begin : csr_snapshot
   bp_be_csr_snapshot_store_production
    #(.contexts_p(num_contexts_p)
      ,.width_p(csr_context_width_lp)
@@ -384,6 +399,7 @@ module bp_be_top
      ,.valid_o(virtual_context_csr_valid_r)
      ,.read_valid_o()
      ,.read_data_o(virtual_context_csr_read_data_lo));
+  end
   // First NPC seeding clones the caller's CSR image. A resident target never
   // takes the context-cache install path, so initialize its inactive physical
   // bank at that same committed seed. Existing contexts keep their own CSRs
@@ -469,6 +485,12 @@ module bp_be_top
   assign context_mem_int_r_context_id_li = context_cache_target_virtual_context_id_r;
   assign context_mem_int_r_line_index_li = context_mem_int_restore_issue_line_r;
 
+  if (no_ctx_store_lp) begin : no_int_context_mem
+    assign context_mem_int_r_v_lo = 1'b0;
+    assign context_mem_int_r_context_id_lo = '0;
+    assign context_mem_int_r_line_index_lo = '0;
+    assign context_mem_int_r_data_lo = '0;
+  end else begin : int_context
   bp_be_context_mem
    #(.context_count_p(num_contexts_p)
      ,.context_id_width_p(context_id_width_p)
@@ -494,6 +516,7 @@ module bp_be_top
      ,.r_line_index_o(context_mem_int_r_line_index_lo)
      ,.r_data_o(context_mem_int_r_data_lo)
      );
+  end
   assign context_cache_bulk_swap_v_li = 1'b0;
   assign context_cache_bulk_swap_w_mask_li = '0;
   assign context_cache_bulk_swap_w_data_li = '0;
@@ -1570,6 +1593,8 @@ module bp_be_top
      ,.tag_mem_pkt_v_i(tag_mem_pkt_v_i)
      ,.tag_mem_pkt_i(tag_mem_pkt_i)
      ,.tag_mem_o(tag_mem_o)
+     ,.tag_row_o(tag_row_o)
+     ,.fill_line_i(fill_line_i)
      ,.tag_mem_pkt_yumi_o(tag_mem_pkt_yumi_o)
 
      ,.data_mem_pkt_v_i(data_mem_pkt_v_i)

@@ -157,6 +157,9 @@ module bp_fe_icache
    , input [icache_tag_mem_pkt_width_lp-1:0]          tag_mem_pkt_i
    , output logic                                     tag_mem_pkt_yumi_o
    , output logic [icache_tag_info_width_lp-1:0]      tag_mem_o
+   // Whole tag row of the last engine tag read (all ways), for one-cycle replay duplicate scans.
+   , output logic [assoc_p*(icache_tag_info_width_lp+1)-1:0] tag_row_o
+   , input [block_width_p-1:0]                        fill_line_i
 
    , input                                            stat_mem_pkt_v_i
    , input [icache_stat_mem_pkt_width_lp-1:0]         stat_mem_pkt_i
@@ -401,7 +404,13 @@ module bp_fe_icache
   logic                                  snoop_tv_r;
   logic [assoc_p-1:0][bank_width_lp-1:0] ld_data_tv_r;
 
-  assign tv_we = v_tv_r ? yumi_i : is_ready;
+  // Do not advance TL->TV while a detached replay install holds the cache:
+  // new TL entries are refused then, so the move would leave IF1 empty, and
+  // when the lock drops IF2 would be consumed in the same cycle its successor
+  // is first accepted. pc_gen's past-incomplete-instruction check (ovr_linear)
+  // compares against the registered IF1 prediction, so a block-aliased taken
+  // prediction would then join a held instruction half to the target block.
+  assign tv_we = v_tv_r ? yumi_i : (is_ready & ~cache_req_lock_i);
   bsg_dff_reset_en
    #(.width_p(1))
    v_tv_reg
@@ -523,11 +532,25 @@ module bp_fe_icache
   logic [block_width_p-1:0] retained_data;
   logic [replay_buffer_slot_width_lp-1:0] replay_buffer_hit_slot_tv;
   logic [data_width_p-1:0] replay_buffer_data_tv;
+  // The buffer lookup (address compare and slot select) runs on the address
+  // entering TV and is registered with the TV stage, so TV only reads the
+  // selected entry; the compare was on the routed fetch-data critical path.
+  // A registered hit is dropped if its slot is rewritten or the buffer is
+  // invalidated before use (see rb_early below); a dropped hit is an ordinary
+  // cache lookup/miss, so this only loses buffer hits, never returns stale
+  // data. BP_ICACHE_RB_LATE_HIT restores the same-cycle lookup.
+`ifdef BP_ICACHE_RB_LATE_HIT
+  wire [paddr_width_p-1:0] rb_cmp_paddr = paddr_tv_r;
+`else
+  wire [paddr_width_p-1:0] rb_cmp_paddr = paddr_tv_n;
+`endif
+  logic rb_cmp_hit;
+  logic [replay_buffer_slot_width_lp-1:0] rb_cmp_slot;
   wire [replay_buffer_bank_width_lp-1:0] replay_buffer_hit_bank_tv
-    = replay_buffer_bank(paddr_tv_r[paddr_width_p-1:block_offset_width_lp]);
+    = replay_buffer_bank(rb_cmp_paddr[paddr_width_p-1:block_offset_width_lp]);
   always_comb begin
-    legacy_replay_buffer_hit_tv = 1'b0;
-    replay_buffer_hit_slot_tv = '0;
+    rb_cmp_hit = 1'b0;
+    rb_cmp_slot = '0;
     if (replay_buffer_banked_lp) begin
       for (int way = replay_buffer_bank_ways_lp-1; way >= 0; way--) begin
         automatic logic [replay_buffer_slot_width_lp-1:0] slot
@@ -536,9 +559,9 @@ module bp_fe_icache
         if (replay_buffer_alloc_r[slot]
             & (&replay_buffer_beat_v_r[slot])
             & (replay_buffer_addr_r[slot]
-               == paddr_tv_r[paddr_width_p-1:block_offset_width_lp])) begin
-          legacy_replay_buffer_hit_tv = 1'b1;
-          replay_buffer_hit_slot_tv = slot;
+               == rb_cmp_paddr[paddr_width_p-1:block_offset_width_lp])) begin
+          rb_cmp_hit = 1'b1;
+          rb_cmp_slot = slot;
         end
       end
     end else begin
@@ -546,12 +569,22 @@ module bp_fe_icache
         if (replay_buffer_p & ~replay_buffer_bram_p & replay_buffer_alloc_r[i]
             & (&replay_buffer_beat_v_r[i])
             & (replay_buffer_addr_r[i]
-               == paddr_tv_r[paddr_width_p-1:block_offset_width_lp])) begin
-          legacy_replay_buffer_hit_tv = 1'b1;
-          replay_buffer_hit_slot_tv = replay_buffer_slot_width_lp'(i);
+               == rb_cmp_paddr[paddr_width_p-1:block_offset_width_lp])) begin
+          rb_cmp_hit = 1'b1;
+          rb_cmp_slot = replay_buffer_slot_width_lp'(i);
         end
     end
-    legacy_replay_buffer_hit_tv &= v_tv_r & decode_tv_r.fetch_op & ~spec_tv_r
+  end
+  logic rb_hit_raw_tv;
+`ifdef BP_ICACHE_RB_LATE_HIT
+  assign rb_hit_raw_tv = rb_cmp_hit;
+  assign replay_buffer_hit_slot_tv = rb_cmp_slot;
+`else
+  logic rb_early_hit_r;
+  assign rb_hit_raw_tv = rb_early_hit_r;  // registered below, after the write decode
+`endif
+  always_comb begin
+    legacy_replay_buffer_hit_tv = rb_hit_raw_tv & v_tv_r & decode_tv_r.fetch_op & ~spec_tv_r
       & ~uncached_tv_r & ~cache_hit_v_tv;
   end
   wire [replay_buffer_bank_width_lp-1:0] replay_buffer_query_bank
@@ -605,9 +638,28 @@ module bp_fe_icache
      *data_width_p+:data_width_p];
   assign data_o = replay_buffer_hit_tv
     ? (replay_buffer_bram_p ? retained_word : replay_buffer_data_tv) : cache_data_tv;
-  assign hit_v_o   = is_ready & v_tv_r & decode_tv_r.fetch_op & ~spec_tv_r &  hit_v_tv;
-  assign miss_v_o  = is_ready & v_tv_r & decode_tv_r.fetch_op &  spec_tv_r & ~hit_v_tv;
-  assign fence_v_o = is_ready & v_tv_r & decode_tv_r.inval_op & snoop_tv_r;
+  // Detached replay installs write the tag/data SRAMs while the cache is
+  // e_ready (demand fills only write in e_miss and then recover). A fetch in
+  // TL/TV across such a write may hold a stale miss (refilling it would
+  // duplicate the line in a second way) or SRAM output disturbed by the write
+  // or reused through the same-index bypass. Report such a fetch as a miss
+  // without a request so the FE refetches; the redirect flushes TL, so the
+  // refetch re-reads the SRAMs.
+  logic install_stale_fetch_tv;  // driven below the SRAM write decode
+
+  // While a detached replay install holds the cache (cache_req_lock_i), new
+  // TL entries are refused, so IF2 must not be consumed either: the frontend
+  // assumes that whenever IF2 is consumed its successor already sits in IF1,
+  // and both its scan overrides and its split-instruction realignment check
+  // against IF1. Consuming IF2 with IF1 empty let a held instruction half be
+  // joined to an unrelated later fetch. Freezing TV instead is safe: a fetch
+  // held in TL/TV across the install is marked stale (install_stale_*) when it
+  // may have observed the installer's SRAM traffic, and is then refetched.
+  assign hit_v_o   = is_ready & v_tv_r & decode_tv_r.fetch_op & ~spec_tv_r &  hit_v_tv
+    & ~install_stale_fetch_tv & ~cache_req_lock_i;
+  assign miss_v_o  = is_ready & v_tv_r & decode_tv_r.fetch_op
+    & ((spec_tv_r & ~hit_v_tv) | install_stale_fetch_tv) & ~cache_req_lock_i;
+  assign fence_v_o = is_ready & v_tv_r & decode_tv_r.inval_op & snoop_tv_r & ~cache_req_lock_i;
 
   ///////////////////////////
   // Stat Mem Storage
@@ -634,10 +686,21 @@ module bp_fe_icache
      );
   assign stat_mem_data_lo.dirty = '0;
 
+  // Demand victim: steer the pseudo-LRU away from protected replay lines.
+  logic [assoc_p-1:0] replay_protect_victim_mask, replay_protect_row;
+  logic [`BSG_SAFE_MINUS(assoc_p, 2):0] replay_protect_lru_mask, replay_protect_lru_data;
+  bsg_lru_pseudo_tree_backup
+   #(.ways_p(assoc_p))
+   replay_protect_backup
+    (.disabled_ways_i(replay_protect_victim_mask)
+     ,.modify_mask_o(replay_protect_lru_mask)
+     ,.modify_data_o(replay_protect_lru_data)
+     );
   bsg_lru_pseudo_tree_encode
    #(.ways_p(assoc_p))
    lru_encoder
-    (.lru_i(stat_mem_data_lo.lru)
+    (.lru_i((stat_mem_data_lo.lru & ~replay_protect_lru_mask)
+            | (replay_protect_lru_data & replay_protect_lru_mask))
      ,.way_id_o(lru_encode)
      );
 
@@ -655,6 +718,7 @@ module bp_fe_icache
   wire inval_req    = decode_tv_r.inval_op & ~snoop_tv_r;
 
   assign cache_req_v_o = is_ready & v_tv_r & |{uncached_req, cached_req, inval_req}
+    & ~(decode_tv_r.fetch_op & install_stale_fetch_tv)
     & ~tv_flush_i & ~retained_wait;
   assign cache_req_cast_o =
    '{addr     : paddr_tv_r
@@ -813,6 +877,7 @@ module bp_fe_icache
      );
 
   assign tag_mem_o = tag_mem_data_lo[tag_mem_pkt_way_r];
+  assign tag_row_o = {replay_protect_row, tag_mem_data_lo};
 
   ///////////////////////////
   // Data Mem Control
@@ -1027,6 +1092,25 @@ module bp_fe_icache
     end
   end
 
+`ifndef BP_ICACHE_RB_LATE_HIT
+  // Registered buffer lookup for TV (see rb_cmp_paddr). The compare saw the
+  // buffer state before this cycle's write, so a write to the matched slot (or
+  // an invalidation) in the latching cycle or while TV holds drops the hit.
+  logic [replay_buffer_slot_width_lp-1:0] rb_early_slot_r;
+  wire rb_slot_hazard = replay_buffer_inval
+    | (replay_buffer_write & (replay_buffer_write_slot == rb_early_slot_r));
+  wire rb_slot_hazard_n = replay_buffer_inval
+    | (replay_buffer_write & (replay_buffer_write_slot == rb_cmp_slot));
+  always_ff @(posedge clk_i)
+    if (reset_i)
+      begin rb_early_hit_r <= 1'b0; rb_early_slot_r <= '0; end
+    else if (tv_we | critical_recv)
+      begin rb_early_hit_r <= rb_cmp_hit & ~rb_slot_hazard_n; rb_early_slot_r <= rb_cmp_slot; end
+    else if (rb_slot_hazard)
+      rb_early_hit_r <= 1'b0;
+  assign replay_buffer_hit_slot_tv = rb_early_slot_r;
+`endif
+
   wire [block_size_in_fill_lp-1:0] retention_next_beats
     = (!replay_buffer_write_match | replay_buffer_pkt_first_r)
       ? replay_buffer_pkt_r.fill_index
@@ -1104,7 +1188,26 @@ module bp_fe_icache
      ,.rot_i(write_data_rot_li)
      ,.o(data_mem_pkt_fill_data_li)
      );
-  wire [assoc_p-1:0][bank_width_lp-1:0] data_mem_pkt_data_li = {block_size_in_fill_lp{data_mem_pkt_fill_data_li}};
+  // A replay installer write with every fill_index bit set carries its whole
+  // line on fill_line_i (BP_REPLAY_WIDE_FILL): bank i takes line word
+  // (i - way), the same placement the per-beat rotation gives. Demand fills
+  // are one beat (one fill_index bit) at a time and never take this path.
+`ifdef BP_REPLAY_WIDE_FILL
+  wire data_mem_pkt_wide = (block_size_in_fill_lp > 1) & (&data_mem_pkt_cast_i.fill_index);
+`else
+  // Without the define the mux below folds away, so default builds pay no area.
+  wire data_mem_pkt_wide = 1'b0;
+`endif
+  logic [block_width_p-1:0] data_mem_pkt_line_rot;
+  bsg_rotate_left
+   #(.width_p(block_width_p))
+   wide_fill_rotate
+    (.data_i(fill_line_i)
+     ,.rot_i(`BSG_SAFE_CLOG2(block_width_p)'(data_mem_pkt_cast_i.way_id*bank_width_lp))
+     ,.o(data_mem_pkt_line_rot)
+     );
+  wire [assoc_p-1:0][bank_width_lp-1:0] data_mem_pkt_data_li = data_mem_pkt_wide
+    ? data_mem_pkt_line_rot : {block_size_in_fill_lp{data_mem_pkt_fill_data_li}};
 
   logic [block_size_in_fill_lp-1:0][fill_size_in_bank_lp-1:0] data_mem_pkt_fill_mask_expanded;
   bsg_expand_bitmask
@@ -1141,6 +1244,42 @@ module bp_fe_icache
         : {data_mem_pkt_cast_i.index, {(assoc_p > 1){data_mem_pkt_offset}}};
       assign data_mem_data_li[i] = data_mem_pkt_data_li[i];
     end
+  // See hit_v_o/miss_v_o: fetches that may have observed an install write.
+  logic install_stale_tl_r, install_stale_tv_r;
+  // The SRAMs latch their last read (latch_last_read_p), so a write to a
+  // different set cannot disturb an in-flight fetch; only same-set writes
+  // (stale tags/data, or a same-index bypass of them) need the refetch.
+  wire install_tag_write = is_ready & tag_mem_slow_write;
+  wire install_data_write = is_ready & (|data_mem_slow_write);
+  wire [sindex_width_lp-1:0] paddr_index_tv = paddr_tv_r[block_offset_width_lp+:sindex_width_lp];
+  wire install_write_tl = (install_tag_write & (tag_mem_pkt_cast_i.index == vaddr_index_tl))
+    | (install_data_write & (data_mem_pkt_cast_i.index == vaddr_index_tl));
+  wire install_write_tv = (install_tag_write & (tag_mem_pkt_cast_i.index == paddr_index_tv))
+    | (install_data_write & (data_mem_pkt_cast_i.index == paddr_index_tv));
+  // TL compares against the tag SRAM's latched output combinationally. The
+  // installer's own tag reads (duplicate scan of other sets) replace that
+  // output, so any such read invalidates a fetch waiting in TL whatever its
+  // set: it could otherwise miss on a resident line (duplicate refill) or hit
+  // another set's way (wrong instructions).
+  wire install_tag_read = is_ready & tag_mem_slow_read;
+  always_ff @(posedge clk_i)
+    if (reset_i | tl_flush_i)
+      install_stale_tl_r <= 1'b0;
+    else
+      install_stale_tl_r <= install_write_tl | install_tag_read
+        | (tl_we ? (install_stale_tl_r & (tag_mem_bypass | data_mem_bypass)) : install_stale_tl_r);
+  always_ff @(posedge clk_i)
+    if (reset_i | tv_flush_i)
+      install_stale_tv_r <= 1'b0;
+    else if (critical_recv)
+      install_stale_tv_r <= 1'b0;
+    else
+      // On a TL->TV move the incoming fetch carries the TL flag, including a
+      // same-set write in this very cycle.
+      install_stale_tv_r <= tv_we ? (install_stale_tl_r | install_write_tl)
+                                  : (install_stale_tv_r | install_write_tv);
+  assign install_stale_fetch_tv = install_stale_tv_r & ~snoop_tv_r;
+
   assign data_mem_pkt_yumi_o = replay_buffer_prefetch_input
     ? 1'b1
     : (data_mem_pkt_cast_i.opcode == e_cache_data_mem_uncached)
@@ -1222,5 +1361,148 @@ module bp_fe_icache
   if (!(`BSG_IS_POW2(assoc_p)))
     $error("Associativity must be power of two");
   // synopsys translate_on
+
+`ifdef BP_REPLAY_STATS
+  // Simulation-only replay survival statistics. A tag publication while the
+  // cache is in its ready state is a replay install (ordinary refills publish
+  // from the miss states). Count each such line's first use, and lines whose
+  // way is rewritten or invalidated before any use.
+  bit replay_unused_r [sets_p][assoc_p];
+  longint unsigned rs_installs, rs_used, rs_evicted_unused, rs_demand_fills;
+  initial begin
+    rs_installs = 0; rs_used = 0; rs_evicted_unused = 0; rs_demand_fills = 0;
+    for (int s = 0; s < sets_p; s++) for (int w = 0; w < assoc_p; w++) replay_unused_r[s][w] = 1'b0;
+  end
+  wire [assoc_p-1:0] rs_hit_vec = (is_ready & v_tv_r & decode_tv_r.fetch_op) ? hit_v_tv_r : '0;
+  wire [sindex_width_lp-1:0] rs_hit_idx = paddr_tv_r[block_offset_width_lp+:sindex_width_lp];
+  always_ff @(posedge clk_i)
+    if (~reset_i) begin
+      if (|rs_hit_vec)
+        for (int w = 0; w < assoc_p; w++)
+          if (rs_hit_vec[w] && replay_unused_r[rs_hit_idx][w]) begin
+            replay_unused_r[rs_hit_idx][w] <= 1'b0; rs_used <= rs_used + 1;
+          end
+      if (tag_mem_slow_write) begin
+        if (replay_unused_r[tag_mem_pkt_cast_i.index][tag_mem_pkt_cast_i.way_id])
+          rs_evicted_unused <= rs_evicted_unused + 1;
+        replay_unused_r[tag_mem_pkt_cast_i.index][tag_mem_pkt_cast_i.way_id]
+          <= is_ready & (tag_mem_pkt_cast_i.opcode == e_cache_tag_mem_set_tag);
+        if (tag_mem_pkt_cast_i.opcode == e_cache_tag_mem_set_tag) begin
+          if (is_ready) rs_installs <= rs_installs + 1;
+          else rs_demand_fills <= rs_demand_fills + 1;
+        end
+      end
+    end
+  // Report cumulative totals periodically: the run ends through a testbench
+  // abort that skips final blocks.
+  longint unsigned rs_cycles = 0;
+  longint unsigned rs_multihit = 0;
+  always_ff @(posedge clk_i)
+    if (~reset_i & v_tv_r & decode_tv_r.fetch_op & ~$onehot0(hit_v_tv_r)) begin
+      if (rs_multihit == 0)
+        $display("REPLAYSTATS icache first multihit t=%0t paddr=%h hit=%b", $time, paddr_tv_r, hit_v_tv_r);
+      rs_multihit <= rs_multihit + 1;
+    end
+  always_ff @(posedge clk_i) begin
+    rs_cycles <= rs_cycles + 1;
+    if ((rs_cycles & 64'h3ffff) == 0) begin
+      automatic longint unsigned left = 0;
+      for (int s = 0; s < sets_p; s++) for (int w = 0; w < assoc_p; w++) left += replay_unused_r[s][w];
+      $display("REPLAYSTATS icache cyc=%0d installs=%0d used=%0d evicted_unused=%0d unused_now=%0d demand_fills=%0d multihit=%0d",
+               rs_cycles, rs_installs, rs_used, rs_evicted_unused, left, rs_demand_fills, rs_multihit);
+    end
+  end
+`ifdef BP_REPLAY_EVLOG
+  // Simulation-only event log for switch-window attribution (analyzed by
+  // research/.../tools/evlog_attr.py). Same free-running cycle count as the
+  // REPLAYSTATS report and the CSR marker log. R=replay install, F=demand
+  // fill, U=first use of a replayed line, X=replayed line overwritten or
+  // invalidated unused (op/ready identify the writer).
+  logic [$bits(tag_mem_pkt_cast_i.tag)-1:0] ev_tag_r [sets_p][assoc_p];
+  always_ff @(posedge clk_i)
+    if (~reset_i) begin
+      if (|rs_hit_vec)
+        for (int w = 0; w < assoc_p; w++)
+          if (rs_hit_vec[w] && replay_unused_r[rs_hit_idx][w])
+            $display("EV %s %0d U %0d %0d %h", "I", rs_cycles, rs_hit_idx, w, ev_tag_r[rs_hit_idx][w]);
+      if (tag_mem_slow_write) begin
+        if (replay_unused_r[tag_mem_pkt_cast_i.index][tag_mem_pkt_cast_i.way_id])
+          $display("EV %s %0d X %0d %0d %h op=%0d ready=%0d", "I", rs_cycles, tag_mem_pkt_cast_i.index,
+                   tag_mem_pkt_cast_i.way_id, ev_tag_r[tag_mem_pkt_cast_i.index][tag_mem_pkt_cast_i.way_id],
+                   tag_mem_pkt_cast_i.opcode, is_ready);
+        if (tag_mem_pkt_cast_i.opcode == e_cache_tag_mem_set_tag) begin
+          ev_tag_r[tag_mem_pkt_cast_i.index][tag_mem_pkt_cast_i.way_id] <= tag_mem_pkt_cast_i.tag;
+          $display("EV %s %0d %s %0d %0d %h", "I", rs_cycles, is_ready ? "R" : "F",
+                   tag_mem_pkt_cast_i.index, tag_mem_pkt_cast_i.way_id, tag_mem_pkt_cast_i.tag);
+        end
+      end
+    end
+`endif
+`endif
+
+  /////////////////////////////////////////////////////////////////////////////
+  // Replay protect-until-first-use (BP_REPLAY_PROTECT). A replayed line is
+  // installed for a program that has not run yet, so recency-based
+  // replacement sees it as old and evicts it before that program arrives.
+  // One bit per way marks replay installs (a tag publication while the cache
+  // is not serving its own miss) until their first hit or until the way is
+  // rewritten. Demand and replay victim selection skip protected ways unless
+  // every way of the set is protected. All bits clear when a new replay burst
+  // starts (an install after BP_REPLAY_PROTECT_GAP quiet cycles), so stale
+  // predictions cannot pin ways. Replacement choice only; never correctness.
+  /////////////////////////////////////////////////////////////////////////////
+`ifdef BP_REPLAY_PROTECT
+`ifndef BP_REPLAY_PROTECT_GAP
+`define BP_REPLAY_PROTECT_GAP 4096
+`endif
+  logic [assoc_p-1:0] replay_protect_r [sets_p];
+  logic [sindex_width_lp-1:0] replay_protect_stat_idx_r, replay_protect_tag_idx_r;
+  logic [15:0] replay_protect_quiet_r;
+  wire [assoc_p-1:0] replay_protect_hit_vec = (is_ready & v_tv_r & decode_tv_r.fetch_op) ? hit_v_tv_r : '0;
+  wire [sindex_width_lp-1:0] replay_protect_hit_idx = paddr_tv_r[block_offset_width_lp+:sindex_width_lp];
+  // The hit qualification depends on the whole FE fetch path (is_ready), so the
+  // clear is applied one cycle late from registers; this keeps the FE path off
+  // the replay_protect_r enables (it was the routed critical path). A late clear
+  // only delays losing protection by a cycle; protection is a replacement hint.
+  logic [assoc_p-1:0] replay_protect_hit_vec_r;
+  logic [sindex_width_lp-1:0] replay_protect_hit_idx_r;
+  always_ff @(posedge clk_i) begin
+    replay_protect_hit_vec_r <= reset_i ? '0 : replay_protect_hit_vec;
+    replay_protect_hit_idx_r <= replay_protect_hit_idx;
+  end
+  wire replay_protect_install = tag_mem_slow_write & is_ready
+    & (tag_mem_pkt_cast_i.opcode == e_cache_tag_mem_set_tag);
+  wire replay_protect_new_burst = replay_protect_install
+    & (replay_protect_quiet_r >= 16'(`BP_REPLAY_PROTECT_GAP));
+  always_ff @(posedge clk_i)
+    if (reset_i) begin
+      for (int s = 0; s < sets_p; s++) replay_protect_r[s] <= '0;
+      replay_protect_quiet_r <= '1;
+      replay_protect_stat_idx_r <= '0;
+      replay_protect_tag_idx_r <= '0;
+    end else begin
+      if (stat_mem_v_li & ~stat_mem_w_li) replay_protect_stat_idx_r <= stat_mem_addr_li;
+      if (tag_mem_pkt_yumi_o & (tag_mem_pkt_cast_i.opcode == e_cache_tag_mem_read))
+        replay_protect_tag_idx_r <= tag_mem_pkt_cast_i.index;
+      replay_protect_quiet_r <= replay_protect_install ? '0
+        : (&replay_protect_quiet_r ? replay_protect_quiet_r : replay_protect_quiet_r + 1'b1);
+      if (replay_protect_new_burst)
+        for (int s = 0; s < sets_p; s++) replay_protect_r[s] <= '0;
+      if (|replay_protect_hit_vec_r)
+        replay_protect_r[replay_protect_hit_idx_r] <= replay_protect_r[replay_protect_hit_idx_r] & ~replay_protect_hit_vec_r;
+      if (tag_mem_slow_write) begin
+        if (tag_mem_pkt_cast_i.opcode inside {e_cache_tag_mem_set_clear, e_cache_tag_mem_set_inval})
+          replay_protect_r[tag_mem_pkt_cast_i.index] <= '0;
+        else
+          replay_protect_r[tag_mem_pkt_cast_i.index][tag_mem_pkt_cast_i.way_id] <= replay_protect_install;
+      end
+    end
+  wire [assoc_p-1:0] replay_protect_stat_vec = replay_protect_r[replay_protect_stat_idx_r];
+  assign replay_protect_victim_mask = &replay_protect_stat_vec ? '0 : replay_protect_stat_vec;
+  assign replay_protect_row = replay_protect_r[replay_protect_tag_idx_r];
+`else
+  assign replay_protect_victim_mask = '0;
+  assign replay_protect_row = '0;
+`endif
 
 endmodule

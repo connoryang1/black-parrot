@@ -65,8 +65,18 @@ module bp_be_fp_box
   wire encode_as_sp = nanbox_v_li || (tag_i == e_fp_sp);
 
   bp_be_fp_reg_s reg32, reg64;
+`ifdef BP_NO_FPU
+  // No FPU: the FP register file holds raw IEEE bits (rec[63:0]) instead of
+  // the HardFloat recoding, so loads, stores, fmv and fsgnj (the only FP
+  // instructions with a datapath left) need no conversion. The tag keeps the
+  // sp/dp NaN-boxing decision of the recoded path; bp_be_fp_unbox undoes it.
+  // Saves the fNToRecFN/recFNToFN converters (~7k LUTs on the xc7z020).
+  assign reg32 = '{tag: e_fp_sp, rec: dp_rec_width_gp'({{word_width_gp{1'b1}}, ieee_i[0+:word_width_gp]})};
+  assign reg64 = '{tag: e_fp_dp, rec: dp_rec_width_gp'(ieee_i)};
+`else
   assign reg32 = '{tag: e_fp_sp, rec: sp2dp_rec};
   assign reg64 = '{tag: e_fp_dp, rec: in_dp_rec_li};
+`endif
 
   assign reg_cast_o = encode_as_sp ? reg32 : reg64;
 

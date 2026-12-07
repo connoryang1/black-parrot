@@ -145,8 +145,18 @@ module bp_dcache_replay_ctrl
                      ,accepted_entry_count_r, fetch_index_r[5:0]
                      ,entry_valid_r, command_count_r[1:0], sequence_busy};
 
+  // A hardware-recorded footprint (BP_REPLAY_HWREC) fills one slot while a
+  // different slot replays, so only the active slot is write-protected.
+`ifdef BP_REPLAY_HWREC
+  wire table_write_ok = ~sequence_busy | (entry_write_slot_i != active_slot_r);
+  wire config_write_ok = ~sequence_busy | (config_write_slot_i != active_slot_r);
+`else
+  wire table_write_ok = ~sequence_busy;
+  wire config_write_ok = ~sequence_busy;
+`endif
+
   always_ff @(posedge clk_i) begin
-    if (entry_write_v_i & ~sequence_busy)
+    if (entry_write_v_i & table_write_ok)
       footprint_mem[{entry_write_slot_i, entry_write_index_i}]
         <= entry_write_paddr_i;
 
@@ -178,7 +188,7 @@ module bp_dcache_replay_ctrl
       drain_age_valid_r <= 1'b0;
       drain_age_r <= '0;
     end else begin
-      if (config_write_v_i & ~sequence_busy) begin
+      if (config_write_v_i & config_write_ok) begin
         count_r[config_write_slot_i] <= config_write_count_i;
         delay_config_r[config_write_slot_i] <= config_write_delay_i;
         gap_config_r[config_write_slot_i] <= config_write_gap_i;
@@ -294,8 +304,11 @@ module bp_dcache_replay_ctrl
   initial begin
     assert (slots_p == 4)
       else $error("data replay CSR encoding requires four footprint slots");
-    assert (entries_per_slot_p == 32)
-      else $error("data replay CSR encoding requires 32 entries per slot");
+    // bp_unicore_lite splits the CSR entry index (10 bits) and count
+    // (11 bits) across two payload fields, so slots of 32..1024 entries fit.
+    assert ((entries_per_slot_p >= 32) && (entries_per_slot_p <= 1024)
+            && ((entries_per_slot_p & (entries_per_slot_p-1)) == 0))
+      else $error("data replay CSR encoding requires 32..1024 (power of two) entries per slot");
     assert (command_queue_els_p == 2)
       else $error("data replay status encoding requires a two-command queue");
     assert (paddr_width_p <= 40)

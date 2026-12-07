@@ -47,7 +47,10 @@ module bp_icache_replay_ctrl
   logic [index_width_lp-1:0] read_index_r;
   logic [paddr_width_p-1:0] entry_paddr_r;
   logic busy_r, read_pending_r, entry_valid_r, resident_query_pending_r;
-  logic [15:0] accepted_count_r;
+  // 256 entries: 9-bit count and index fields; 512: 10-bit, and the
+  // accepted-entry counter gives up the two extra status bits.
+  localparam int acc_w_lp = 16 - 2*(count_width_lp - 9);
+  logic [acc_w_lp-1:0] accepted_count_r;
   logic [7:0] trigger_count_r, dropped_trigger_count_r;
   logic [8:0] resident_drop_count_r;
 
@@ -73,9 +76,9 @@ module bp_icache_replay_ctrl
   //       1     prefix replay active
   //       2     one table entry waiting for query/admission
   //       3     synchronous table read pending
-  //      12:4   configured entry count
-  //      21:13  next table index
-  //      37:22  accepted prefix entries
+  //      12:4   configured entry count   (512 entries: 13:4, then all
+  //      21:13  next table index          fields below up to bit 37 shift
+  //      37:22  accepted prefix entries   by 1-2 bits; accepted is 14 bits)
   //      45:38  accepted triggers
   //      53:46  triggers dropped while busy/unconfigured
   //      54     completed-buffer query pending
@@ -86,7 +89,9 @@ module bp_icache_replay_ctrl
                      ,read_pending_r, entry_valid_r, busy_r, replay_ready_i};
 
   always_ff @(posedge clk_i) begin
-    if (entry_write_v_i & ~busy_r)
+    // Entries past the range being replayed may be written while it runs
+    // (hardware append learning records residual misses during a replay).
+    if (entry_write_v_i & (~busy_r | ({1'b0, entry_write_index_i} >= fetch_end_r)))
       prefix_mem[entry_write_index_i] <= entry_write_paddr_i;
 
     if (reset_i) begin
@@ -104,7 +109,9 @@ module bp_icache_replay_ctrl
       dropped_trigger_count_r <= '0;
       resident_drop_count_r <= '0;
     end else begin
-      if (count_write_v_i & ~busy_r)
+      // fetch_end_r is latched at the trigger, so a count write (an append
+      // publishing a longer table) is safe during a replay.
+      if (count_write_v_i)
         count_r <= count_i;
 
       if (clear_counters_i) begin
@@ -166,9 +173,9 @@ module bp_icache_replay_ctrl
   end
 
   initial begin
-    assert (els_p == 256)
-      else $error("shared I-cache replay CSR encoding requires 256 entries");
-    assert (paddr_width_p <= 56)
+    assert (els_p == 256 || els_p == 512)
+      else $error("shared I-cache replay CSR encoding supports 256 or 512 entries");
+    assert (paddr_width_p <= 64 - index_width_lp)
       else $error("shared I-cache replay entry does not fit one CSR payload");
   end
 

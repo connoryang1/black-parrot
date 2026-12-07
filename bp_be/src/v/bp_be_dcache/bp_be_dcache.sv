@@ -179,6 +179,9 @@ module bp_be_dcache
    , input [dcache_tag_mem_pkt_width_lp-1:0]         tag_mem_pkt_i
    , output logic                                    tag_mem_pkt_yumi_o
    , output logic [dcache_tag_info_width_lp-1:0]     tag_mem_o
+   // Whole tag row of the last engine tag read (all ways), for one-cycle replay duplicate scans.
+   , output logic [assoc_p*(dcache_tag_info_width_lp+1)-1:0] tag_row_o
+   , input [block_width_p-1:0]                        fill_line_i
 
    , input                                           stat_mem_pkt_v_i
    , input [dcache_stat_mem_pkt_width_lp-1:0]        stat_mem_pkt_i
@@ -617,10 +620,21 @@ module bp_be_dcache
     );
 
   logic [lg_assoc_lp-1:0] lru_encode;
+  // Demand victim: steer the pseudo-LRU away from protected replay lines.
+  logic [assoc_p-1:0] replay_protect_victim_mask, replay_protect_row;
+  logic [`BSG_SAFE_MINUS(assoc_p, 2):0] replay_protect_lru_mask, replay_protect_lru_data;
+  bsg_lru_pseudo_tree_backup
+   #(.ways_p(assoc_p))
+   replay_protect_backup
+    (.disabled_ways_i(replay_protect_victim_mask)
+     ,.modify_mask_o(replay_protect_lru_mask)
+     ,.modify_data_o(replay_protect_lru_data)
+     );
   bsg_lru_pseudo_tree_encode
    #(.ways_p(assoc_p))
    lru_encoder
-    (.lru_i(stat_mem_data_lo.lru)
+    (.lru_i((stat_mem_data_lo.lru & ~replay_protect_lru_mask)
+            | (replay_protect_lru_data & replay_protect_lru_mask))
      ,.way_id_o(lru_encode)
      );
 
@@ -1006,6 +1020,7 @@ module bp_be_dcache
      );
 
   assign tag_mem_o = tag_mem_data_lo[tag_mem_pkt_way_r];
+  assign tag_row_o = {replay_protect_row, tag_mem_data_lo};
 
   ///////////////////////////
   // Data Mem Control
@@ -1035,7 +1050,26 @@ module bp_be_dcache
      ,.rot_i(write_data_rot_li)
      ,.o(data_mem_pkt_fill_data_li)
      );
-  wire [assoc_p-1:0][bank_width_lp-1:0] data_mem_pkt_data_li = {block_size_in_fill_lp{data_mem_pkt_fill_data_li}};
+  // A replay installer write with every fill_index bit set carries its whole
+  // line on fill_line_i (BP_REPLAY_WIDE_FILL): bank i takes line word
+  // (i - way), the same placement the per-beat rotation gives. Demand fills
+  // are one beat (one fill_index bit) at a time and never take this path.
+`ifdef BP_REPLAY_WIDE_FILL
+  wire data_mem_pkt_wide = (block_size_in_fill_lp > 1) & (&data_mem_pkt_cast_i.fill_index);
+`else
+  // Without the define the mux below folds away, so default builds pay no area.
+  wire data_mem_pkt_wide = 1'b0;
+`endif
+  logic [block_width_p-1:0] data_mem_pkt_line_rot;
+  bsg_rotate_left
+   #(.width_p(block_width_p))
+   wide_fill_rotate
+    (.data_i(fill_line_i)
+     ,.rot_i(`BSG_SAFE_CLOG2(block_width_p)'(data_mem_pkt_cast_i.way_id*bank_width_lp))
+     ,.o(data_mem_pkt_line_rot)
+     );
+  wire [assoc_p-1:0][bank_width_lp-1:0] data_mem_pkt_data_li = data_mem_pkt_wide
+    ? data_mem_pkt_line_rot : {block_size_in_fill_lp{data_mem_pkt_fill_data_li}};
 
   localparam dword_mask_width_lp = `BSG_SAFE_CLOG2(num_words_per_bank_lp);
   wire [dword_mask_width_lp-1:0] wbuf_dword_sel = wbuf_entry_out.caddr[3+:dword_mask_width_lp];
@@ -1469,5 +1503,132 @@ module bp_be_dcache
     (.i(snoop_bank)
      ,.o(snoop_bank_sel_one_hot)
      );
+
+
+`ifdef BP_REPLAY_STATS
+  // Simulation-only replay survival statistics. A tag publication while the
+  // cache is in its ready state is a replay install (ordinary refills publish
+  // from the miss states). Count each such line's first use, and lines whose
+  // way is rewritten or invalidated before any use.
+  bit replay_unused_r [sets_p][assoc_p];
+  longint unsigned rs_installs, rs_used, rs_evicted_unused, rs_demand_fills;
+  initial begin
+    rs_installs = 0; rs_used = 0; rs_evicted_unused = 0; rs_demand_fills = 0;
+    for (int s = 0; s < sets_p; s++) for (int w = 0; w < assoc_p; w++) replay_unused_r[s][w] = 1'b0;
+  end
+  wire [assoc_p-1:0] rs_hit_vec = v_tv_r ? ((decode_tv_r.load_op ? load_hit_v_tv_r : '0) | (decode_tv_r.store_op ? store_hit_v_tv_r : '0)) : '0;
+  wire [sindex_width_lp-1:0] rs_hit_idx = paddr_index_tv;
+  always_ff @(posedge clk_i)
+    if (~reset_i) begin
+      if (|rs_hit_vec)
+        for (int w = 0; w < assoc_p; w++)
+          if (rs_hit_vec[w] && replay_unused_r[rs_hit_idx][w]) begin
+            replay_unused_r[rs_hit_idx][w] <= 1'b0; rs_used <= rs_used + 1;
+          end
+      if (tag_mem_slow_write) begin
+        if (replay_unused_r[tag_mem_pkt_cast_i.index][tag_mem_pkt_cast_i.way_id])
+          rs_evicted_unused <= rs_evicted_unused + 1;
+        replay_unused_r[tag_mem_pkt_cast_i.index][tag_mem_pkt_cast_i.way_id]
+          <= is_ready & (tag_mem_pkt_cast_i.opcode == e_cache_tag_mem_set_tag);
+        if (tag_mem_pkt_cast_i.opcode == e_cache_tag_mem_set_tag) begin
+          if (is_ready) rs_installs <= rs_installs + 1;
+          else rs_demand_fills <= rs_demand_fills + 1;
+        end
+      end
+    end
+  // Report cumulative totals periodically: the run ends through a testbench
+  // abort that skips final blocks.
+  longint unsigned rs_cycles = 0;
+  always_ff @(posedge clk_i) begin
+    rs_cycles <= rs_cycles + 1;
+    if ((rs_cycles & 64'h3ffff) == 0) begin
+      automatic longint unsigned left = 0;
+      for (int s = 0; s < sets_p; s++) for (int w = 0; w < assoc_p; w++) left += replay_unused_r[s][w];
+      $display("REPLAYSTATS dcache cyc=%0d installs=%0d used=%0d evicted_unused=%0d unused_now=%0d demand_fills=%0d",
+               rs_cycles, rs_installs, rs_used, rs_evicted_unused, left, rs_demand_fills);
+    end
+  end
+`ifdef BP_REPLAY_EVLOG
+  // Simulation-only event log for switch-window attribution (analyzed by
+  // research/.../tools/evlog_attr.py). Same free-running cycle count as the
+  // REPLAYSTATS report and the CSR marker log. R=replay install, F=demand
+  // fill, U=first use of a replayed line, X=replayed line overwritten or
+  // invalidated unused (op/ready identify the writer).
+  logic [$bits(tag_mem_pkt_cast_i.tag)-1:0] ev_tag_r [sets_p][assoc_p];
+  always_ff @(posedge clk_i)
+    if (~reset_i) begin
+      if (|rs_hit_vec)
+        for (int w = 0; w < assoc_p; w++)
+          if (rs_hit_vec[w] && replay_unused_r[rs_hit_idx][w])
+            $display("EV %s %0d U %0d %0d %h", "D", rs_cycles, rs_hit_idx, w, ev_tag_r[rs_hit_idx][w]);
+      if (tag_mem_slow_write) begin
+        if (replay_unused_r[tag_mem_pkt_cast_i.index][tag_mem_pkt_cast_i.way_id])
+          $display("EV %s %0d X %0d %0d %h op=%0d ready=%0d", "D", rs_cycles, tag_mem_pkt_cast_i.index,
+                   tag_mem_pkt_cast_i.way_id, ev_tag_r[tag_mem_pkt_cast_i.index][tag_mem_pkt_cast_i.way_id],
+                   tag_mem_pkt_cast_i.opcode, is_ready);
+        if (tag_mem_pkt_cast_i.opcode == e_cache_tag_mem_set_tag) begin
+          ev_tag_r[tag_mem_pkt_cast_i.index][tag_mem_pkt_cast_i.way_id] <= tag_mem_pkt_cast_i.tag;
+          $display("EV %s %0d %s %0d %0d %h", "D", rs_cycles, is_ready ? "R" : "F",
+                   tag_mem_pkt_cast_i.index, tag_mem_pkt_cast_i.way_id, tag_mem_pkt_cast_i.tag);
+        end
+      end
+    end
+`endif
+`endif
+
+  /////////////////////////////////////////////////////////////////////////////
+  // Replay protect-until-first-use (BP_REPLAY_PROTECT). A replayed line is
+  // installed for a program that has not run yet, so recency-based
+  // replacement sees it as old and evicts it before that program arrives.
+  // One bit per way marks replay installs (a tag publication while the cache
+  // is not serving its own miss) until their first hit or until the way is
+  // rewritten. Demand and replay victim selection skip protected ways unless
+  // every way of the set is protected. All bits clear when a new replay burst
+  // starts (an install after BP_REPLAY_PROTECT_GAP quiet cycles), so stale
+  // predictions cannot pin ways. Replacement choice only; never correctness.
+  /////////////////////////////////////////////////////////////////////////////
+`ifdef BP_REPLAY_PROTECT
+`ifndef BP_REPLAY_PROTECT_GAP
+`define BP_REPLAY_PROTECT_GAP 4096
+`endif
+  logic [assoc_p-1:0] replay_protect_r [sets_p];
+  logic [sindex_width_lp-1:0] replay_protect_stat_idx_r, replay_protect_tag_idx_r;
+  logic [15:0] replay_protect_quiet_r;
+  wire [assoc_p-1:0] replay_protect_hit_vec = v_tv_r ? ((decode_tv_r.load_op ? load_hit_v_tv_r : '0) | (decode_tv_r.store_op ? store_hit_v_tv_r : '0)) : '0;
+  wire [sindex_width_lp-1:0] replay_protect_hit_idx = paddr_index_tv;
+  wire replay_protect_install = tag_mem_slow_write & is_ready
+    & (tag_mem_pkt_cast_i.opcode == e_cache_tag_mem_set_tag);
+  wire replay_protect_new_burst = replay_protect_install
+    & (replay_protect_quiet_r >= 16'(`BP_REPLAY_PROTECT_GAP));
+  always_ff @(posedge clk_i)
+    if (reset_i) begin
+      for (int s = 0; s < sets_p; s++) replay_protect_r[s] <= '0;
+      replay_protect_quiet_r <= '1;
+      replay_protect_stat_idx_r <= '0;
+      replay_protect_tag_idx_r <= '0;
+    end else begin
+      if (stat_mem_v_li & ~stat_mem_w_li) replay_protect_stat_idx_r <= stat_mem_addr_li;
+      if (tag_mem_pkt_yumi_o & (tag_mem_pkt_cast_i.opcode == e_cache_tag_mem_read))
+        replay_protect_tag_idx_r <= tag_mem_pkt_cast_i.index;
+      replay_protect_quiet_r <= replay_protect_install ? '0
+        : (&replay_protect_quiet_r ? replay_protect_quiet_r : replay_protect_quiet_r + 1'b1);
+      if (replay_protect_new_burst)
+        for (int s = 0; s < sets_p; s++) replay_protect_r[s] <= '0;
+      if (|replay_protect_hit_vec)
+        replay_protect_r[replay_protect_hit_idx] <= replay_protect_r[replay_protect_hit_idx] & ~replay_protect_hit_vec;
+      if (tag_mem_slow_write) begin
+        if (tag_mem_pkt_cast_i.opcode inside {e_cache_tag_mem_set_clear, e_cache_tag_mem_set_inval})
+          replay_protect_r[tag_mem_pkt_cast_i.index] <= '0;
+        else
+          replay_protect_r[tag_mem_pkt_cast_i.index][tag_mem_pkt_cast_i.way_id] <= replay_protect_install;
+      end
+    end
+  wire [assoc_p-1:0] replay_protect_stat_vec = replay_protect_r[replay_protect_stat_idx_r];
+  assign replay_protect_victim_mask = &replay_protect_stat_vec ? '0 : replay_protect_stat_vec;
+  assign replay_protect_row = replay_protect_r[replay_protect_tag_idx_r];
+`else
+  assign replay_protect_victim_mask = '0;
+  assign replay_protect_row = '0;
+`endif
 
 endmodule

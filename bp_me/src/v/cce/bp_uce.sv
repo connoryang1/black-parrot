@@ -39,6 +39,10 @@ module bp_uce
     // buffer. I-cache replay has no such buffer and captures every beat only
     // in the detached line store until installation.
     , parameter bit prefetch_critical_forward_p = 1'b1
+    // Installer drain before touching the arrays. The D-cache needs it (TL/TV
+    // and write buffer); the I-cache freezes TL/TV under the lock and refetches
+    // anything that may have observed an installation, so it may skip it.
+    , parameter bit install_drain_p = 1'b1
     // Completed full-line replies may retire into a cache-local advisory
     // buffer instead of replacing a line in the live cache arrays. This is
     // required for instruction replay: asynchronous slow-path writes to a
@@ -64,6 +68,13 @@ module bp_uce
     , input                                          cache_req_v_i
     , output logic                                   cache_req_yumi_o
     , output logic                                   cache_req_lock_o
+    // cache_req_lock_o without the same-cycle installer acquire (state only)
+    , output logic                                   cache_req_lock_state_o
+    // Replay bandwidth sharing: report this client's ordinary (demand) traffic
+    // and in-flight replay reads; a throttled client issues no new replay read.
+    , output logic                                   demand_active_o
+    , output logic [7:0]                             replay_inflight_o
+    , input                                          replay_issue_throttle_i
     , input [cache_req_metadata_width_lp-1:0]        cache_req_metadata_i
     , input                                          cache_req_metadata_v_i
     // Physical, permission-checked data previews enter independently of the
@@ -122,6 +133,10 @@ module bp_uce
     , output logic                                   tag_mem_pkt_v_o
     , input                                          tag_mem_pkt_yumi_i
     , input [cache_tag_info_width_lp-1:0]            tag_mem_i
+    // Whole tag row (all ways) of the last engine tag read.
+    , input [assoc_p*(cache_tag_info_width_lp+1)-1:0]    tag_row_i
+    // Whole replay line for a one-cycle installer fill (BP_REPLAY_WIDE_FILL).
+    , output [block_width_p-1:0]                    install_line_o
 
     , output logic [cache_data_mem_pkt_width_lp-1:0] data_mem_pkt_o
     , output logic                                   data_mem_pkt_v_o
@@ -203,6 +218,16 @@ module bp_uce
   // detached request owns one line buffer, allowing responses to complete at
   // memory speed while the single cache write port drains lines later.
   logic [block_size_in_fill_lp-1:0][fill_width_p-1:0] prefetch_install_line_r;
+  // Write the whole installed line in one cycle (all fill_index bits set,
+  // data on install_line_o) instead of one beat per cycle. Each beat of a line
+  // lands in a different data bank, so the caches can accept it at once.
+  localparam bit prefetch_wide_fill_lp =
+`ifdef BP_REPLAY_WIDE_FILL
+    (block_size_in_fill_lp > 1) && !prefetch_side_buffer_p;
+`else
+    1'b0;
+`endif
+  assign install_line_o = prefetch_install_line_r;
   logic prefetch_free_v, prefetch_issue_v, prefetch_duplicate_v;
   logic detached_prefetch_duplicate_v, detached_prefetch_demand_match;
   logic detached_prefetch_resident_demand_match;
@@ -210,6 +235,8 @@ module bp_uce
   logic [prefetch_slot_width_lp-1:0] prefetch_free_slot, prefetch_issue_slot;
   logic prefetch_demand_match;
   logic prefetch_issue, prefetch_response, prefetch_response_yumi;
+  // Ordinary FSM owns the L1 data port this cycle (see the reply forwarding).
+  logic fsm_data_mem_claim;
   logic [prefetch_slot_width_lp-1:0] prefetch_response_slot;
   logic [prefetch_id_width_lp-1:0] prefetch_response_id;
   logic prefetch_response_id_v;
@@ -402,6 +429,7 @@ module bp_uce
     ,e_retained_lookup
     ,e_retained_wait
     ,e_retained_fill
+    ,e_imerge_done
   } state_n, state_r;
 
   wire is_reset           = (state_r == e_reset);
@@ -591,6 +619,8 @@ module bp_uce
   wire prefetch_response_header = prefetch_p & fsm_rev_v_li
     & fsm_rev_header_li.payload.prefetch
     & (fsm_rev_header_li.msg_type == e_bedrock_mem_rd);
+  // A replay reply with no valid, issued slot (see the drain below).
+  wire prefetch_response_orphan = prefetch_response_header & ~prefetch_response;
   assign prefetch_response = prefetch_response_header & prefetch_response_id_v
     & (prefetch_response_id_v
        ? prefetch_valid_r[prefetch_response_slot]
@@ -713,6 +743,10 @@ module bp_uce
   // very latency that prefetching is intended to hide.
   wire [`BSG_WIDTH(coh_noc_max_credits_p)-1:0] prefetch_outstanding_count
     = `BSG_WIDTH(coh_noc_max_credits_p)'($countones(prefetch_sent_r & ~prefetch_complete_r));
+  // Credits cover both ordinary and replay requests, so any excess over the
+  // in-flight replay count is ordinary traffic.
+  assign demand_active_o = cache_req_v_r | (credit_count_lo != prefetch_outstanding_count);
+  assign replay_inflight_o = 8'(prefetch_outstanding_count);
 
   // Detached hints reserve distinct ways relative to one another, but stores
   // and ordinary fills may change the set while memory is outstanding. Validate
@@ -738,6 +772,30 @@ module bp_uce
       & (prefetch_install_tag.tag
          == prefetch_addr_r[prefetch_install_slot_r]
               [block_offset_width_lp+index_width_lp+:tag_width_p]);
+  // BP_REPLAY_FAST_SCAN: one tag read returns the whole row, so the duplicate
+  // scan checks every way at once, and the stat read for victim selection is
+  // issued in the same cycle (separate port). The installer then needs
+  // read(1) + check(1) instead of 8 x (read + check) + stat read + check.
+`ifdef BP_REPLAY_FAST_SCAN
+  localparam bit prefetch_fast_scan_lp = 1'b1;
+`else
+  localparam bit prefetch_fast_scan_lp = 1'b0;
+`endif
+  bp_cache_tag_info_s [assoc_p-1:0] prefetch_install_row;
+  assign prefetch_install_row = tag_row_i[0+:assoc_p*cache_tag_info_width_lp];
+  // Ways of the read set holding replayed lines not yet used (the cache's
+  // BP_REPLAY_PROTECT bits; zero without it). The installer leaves them alone
+  // and drops its line instead when no other clean way exists.
+  wire [assoc_p-1:0] prefetch_install_protect = tag_row_i[assoc_p*cache_tag_info_width_lp+:assoc_p];
+  logic prefetch_install_row_match;
+  always_comb begin
+    prefetch_install_row_match = 1'b0;
+    for (int i = 0; i < assoc_p; i++)
+      prefetch_install_row_match |= (prefetch_install_row[i].state != e_COH_I)
+        & (prefetch_install_row[i].tag
+           == prefetch_addr_r[prefetch_install_slot_r]
+                [block_offset_width_lp+index_width_lp+:tag_width_p]);
+  end
 
   logic [assoc_p-1:0] prefetch_install_reserved_ways;
   logic prefetch_install_way_available;
@@ -750,7 +808,7 @@ module bp_uce
   bsg_lru_pseudo_tree_backup
    #(.ways_p(assoc_p))
    prefetch_install_lru_backup
-    (.disabled_ways_i(prefetch_install_stat.dirty | prefetch_install_reserved_ways)
+    (.disabled_ways_i(prefetch_install_stat.dirty | prefetch_install_protect | prefetch_install_reserved_ways)
      ,.modify_mask_o(prefetch_install_lru_modify_mask)
      ,.modify_data_o(prefetch_install_lru_modify_data)
      );
@@ -783,11 +841,12 @@ module bp_uce
     prefetch_install_way = prefetch_way_r[prefetch_install_slot_r];
     prefetch_install_way_available
       = ~prefetch_install_stat.dirty[prefetch_way_r[prefetch_install_slot_r]]
+        & ~prefetch_install_protect[prefetch_way_r[prefetch_install_slot_r]]
         & ~prefetch_install_reserved_ways[prefetch_way_r[prefetch_install_slot_r]];
     if (!prefetch_install_way_available) begin
       prefetch_install_way = prefetch_install_lru_way;
       prefetch_install_way_available
-        = ~&(prefetch_install_stat.dirty | prefetch_install_reserved_ways);
+        = ~&(prefetch_install_stat.dirty | prefetch_install_protect | prefetch_install_reserved_ways);
     end
   end
 
@@ -813,6 +872,50 @@ module bp_uce
     & (prefetch_install_state_r == e_pf_idle);
   wire prefetch_install_safe_to_wait
     = (credit_count_lo == prefetch_outstanding_count);
+  // A completed replay line already sits in its per-slot fill buffer, off the
+  // shared reverse link, so waiting for an unrelated demand to retire cannot
+  // block that demand's response. With hold enabled the installer keeps such
+  // a line and installs it once the cache is free; it still drops the line
+  // when the resident demand is for the same line (each would wait on the
+  // other). Without hold, any resident or outstanding demand drops it, which
+  // discards nearly all replay arriving during a run of demand misses.
+`ifdef BP_REPLAY_HOLD_ON_DEMAND
+  localparam bit replay_hold_on_demand_lp = 1'b1;
+`else
+  localparam bit replay_hold_on_demand_lp = 1'b0;
+`endif
+  wire prefetch_complete_same_line_demand = cache_req_v_r
+    & (prefetch_addr_r[prefetch_complete_slot][paddr_width_p-1:block_offset_width_lp]
+       == cache_req_r.addr[paddr_width_p-1:block_offset_width_lp]);
+  wire prefetch_install_drop_for_demand = replay_hold_on_demand_lp
+    ? prefetch_complete_same_line_demand : cache_req_v_r;
+  wire prefetch_install_drop_unsafe = ~replay_hold_on_demand_lp
+    & ~prefetch_install_safe_to_wait;
+  // BP_REPLAY_IMERGE (demand-priority caches, i.e. the I-cache): a demand
+  // miss whose line is already sent or complete in a live replay slot no
+  // longer cancels that slot and refetches from memory. The demand stays held
+  // at the boundary (as every duplicate is), the installer is allowed to run
+  // under it, and when that slot publishes the line the demand is accepted
+  // and completed without a refill (e_imerge_done): the frontend refetches and
+  // hits. A late replay line then costs its remaining latency, not a full
+  // second round trip. A slot that drops instead of publishing leaves the
+  // demand to refill normally. Queued (unsent) slots keep the old behavior.
+`ifdef BP_REPLAY_IMERGE
+  localparam bit imerge_lp = prefetch_demand_priority_p & prefetch_full_line_p & ~prefetch_side_buffer_p;
+`else
+  localparam bit imerge_lp = 1'b0;
+`endif
+  logic imerge_wait;
+  always_comb begin
+    imerge_wait = 1'b0;
+    for (int i = 0; i < prefetch_els_p; i++)
+      imerge_wait |= prefetch_valid_r[i] & ~prefetch_cancel_r[i]
+        & (prefetch_sent_r[i] | prefetch_complete_r[i])
+        & (prefetch_addr_r[i][paddr_width_p-1:prefetch_match_offset_width_lp]
+           == cache_req_cast_i.addr[paddr_width_p-1:prefetch_match_offset_width_lp]);
+    imerge_wait &= imerge_lp & cache_req_v_i & (miss_load_v_li | miss_store_v_li);
+  end
+  wire demand_prio = prefetch_demand_priority_p & cache_req_v_i & ~imerge_wait;
   wire prefetch_install_available = prefetch_install_safe_to_wait
     & (is_ready | is_backoff)
     & ~cache_req_v_r & ~cache_req_metadata_v_r & ~cache_req_metadata_v_i
@@ -820,8 +923,37 @@ module bp_uce
     // Do not acquire the installer in the same cycle that demand priority
     // allows an architectural request to enter the UCE. Otherwise both become
     // resident at the following edge and each waits for the other to retire.
-    & ~(prefetch_demand_priority_p & cache_req_v_i);
+    & ~demand_prio;
   wire prefetch_install_acquire = prefetch_install_begin & prefetch_install_available;
+  // BP_REPLAY_CHAIN: when a publication completes and another replay line is
+  // already complete, start it at once under the still-held lock: the cache
+  // pipeline is frozen and drained, so idle + drain (5 cycles) are skipped.
+  // Any ordinary or hint request waiting at the cache boundary ends the chain
+  // so the lock is released exactly as before.
+`ifdef BP_REPLAY_CHAIN
+  localparam bit prefetch_chain_lp = 1'b1;
+`else
+  localparam bit prefetch_chain_lp = 1'b0;
+`endif
+  logic prefetch_chain_v;
+  logic [prefetch_slot_width_lp-1:0] prefetch_chain_slot;
+  always_comb begin
+    prefetch_chain_v = 1'b0;
+    prefetch_chain_slot = '0;
+    for (int i = prefetch_els_p-1; i >= 0; i--)
+      if (prefetch_complete_r[i] & ~prefetch_cancel_r[i]
+          & (prefetch_slot_width_lp'(i) != prefetch_install_slot_r)) begin
+        prefetch_chain_v = 1'b1;
+        prefetch_chain_slot = prefetch_slot_width_lp'(i);
+      end
+  end
+  wire prefetch_install_chain = prefetch_chain_lp & prefetch_full_line_p
+    & ~prefetch_side_buffer_p & ~retained_buffer_p
+    & (prefetch_install_state_r == e_pf_publish)
+    & tag_mem_pkt_v_o & tag_mem_pkt_yumi_i & stat_mem_pkt_yumi_i
+    & prefetch_chain_v & prefetch_install_safe_to_wait
+    & ~cache_req_v_i & ~cache_req_v_r & ~cache_req_metadata_v_r & ~cache_req_metadata_v_i
+    & ~prefetch_metadata_pending_v_r & ~inval_v_li & ~retained_clear;
   wire prefetch_install_owned = prefetch_install_acquire
     | (prefetch_install_state_r inside {e_pf_drain, e_pf_read_tag, e_pf_check_tag,
                                        e_pf_read_stat, e_pf_check_stat,
@@ -843,7 +975,7 @@ module bp_uce
   // demand priority. No clear is delayed and the common yumi path is unchanged.
   assign retained_maintenance_o = retained_buffer_p & retained_maintenance_v_li
     & is_ready & cache_req_ready_lo & ~cache_req_v_r
-    & ~(prefetch_install_owned & ~(prefetch_demand_priority_p & cache_req_v_i));
+    & ~(prefetch_install_owned & ~demand_prio);
   wire prefetch_install_retire
     = (prefetch_install_state_r == e_pf_drop)
       | (prefetch_side_buffer_p
@@ -854,6 +986,23 @@ module bp_uce
          & (retained_buffer_p
             ? (retained_insert_owned_r & retained_insert_pf_r & retained_insert_done_i)
             : (tag_mem_pkt_v_o & tag_mem_pkt_yumi_i & stat_mem_pkt_yumi_i)));
+  // BP_REPLAY_IMERGE: remember that the held demand's line was published.
+  wire imerge_publish = imerge_lp & (prefetch_install_state_r == e_pf_publish)
+    & prefetch_install_retire & cache_req_v_i & (miss_load_v_li | miss_store_v_li)
+    & (prefetch_addr_r[prefetch_install_slot_r][paddr_width_p-1:block_offset_width_lp]
+       == cache_req_cast_i.addr[paddr_width_p-1:block_offset_width_lp]);
+  logic imerge_done_r;
+  logic [paddr_width_p-1:block_offset_width_lp] imerge_line_r;
+  wire imerge_hit = imerge_done_r & (miss_load_v_li | miss_store_v_li)
+    & (imerge_line_r == cache_req_cast_i.addr[paddr_width_p-1:block_offset_width_lp]);
+  always_ff @(posedge clk_i)
+    if (reset_i | ~imerge_lp)
+      imerge_done_r <= 1'b0;
+    else if (imerge_publish) begin
+      imerge_done_r <= 1'b1;
+      imerge_line_r <= cache_req_cast_i.addr[paddr_width_p-1:block_offset_width_lp];
+    end else if (~cache_req_v_i | cache_req_yumi_o | ~imerge_hit | inval_v_li)
+      imerge_done_r <= 1'b0;
   wire prefetch_install_packet = prefetch_response
     & (prefetch_response_slot == prefetch_install_slot_r);
   wire prefetch_install_full = prefetch_complete_r[prefetch_install_slot_r];
@@ -862,8 +1011,15 @@ module bp_uce
   // identify the stale reply. Cancel the still-owned packet at the actual
   // writeback boundary; ordinary ownership/credits prevent publication until
   // after this boundary. Later reads observe the ordered writeback instead.
-  wire retained_writeback = retained_buffer_p & fsm_fwd_v_lo & fsm_fwd_ready_then_li
-    & (fsm_fwd_header_lo.msg_type == e_bedrock_mem_wr);
+  // A write this cache sends downstream supersedes any replay copy of the
+  // same line read from memory before it: a replay that bypasses the L2 can
+  // otherwise install data older than the write. Retire every matching replay
+  // slot (issued, completed or held) and abort a matching installation.
+  wire retained_writeback = fsm_fwd_v_lo & fsm_fwd_ready_then_li
+    & (fsm_fwd_header_lo.msg_type inside {e_bedrock_mem_wr, e_bedrock_mem_amo});
+  wire replay_install_write_conflict = ~retained_buffer_p & retained_writeback
+    & (fsm_fwd_header_lo.addr[paddr_width_p-1:block_offset_width_lp]
+       == prefetch_addr_r[prefetch_install_slot_r][paddr_width_p-1:block_offset_width_lp]);
 
   wire retained_prefetch_mutation = retained_mutation
     & (retained_mutation_paddr_i[paddr_width_p-1:block_offset_width_lp]
@@ -1027,6 +1183,20 @@ module bp_uce
   // with the installer's tag/stat/invalidate transactions.
   assign cache_req_lock_o = is_reset | is_init | inval_v_r | clean_v_r | flush_v_r
     | prefetch_install_lock;
+  // The acquire term depends combinationally on cache_req_v_i. For the
+  // I-cache that closes a loop (lock -> hit_v/yumi -> frontend override ->
+  // tv_flush -> cache_req_v -> acquire -> lock); it is logically false, but
+  // Vivado broke it by making every path through the lock a false path,
+  // leaving lock-to-fetch paths untimed. The installer touches no SRAM in its
+  // acquire cycle (idle -> read_tag/drain), so a cache may use this registered
+  // form: it freezes one cycle later, and a fetch accepted in the acquire
+  // cycle is caught by the cache's install_stale_* tracking of the installer's
+  // tag reads and writes, exactly like a fetch already in TL at acquire.
+  assign cache_req_lock_state_o = is_reset | is_init | inval_v_r | clean_v_r | flush_v_r
+    | (~prefetch_side_buffer_p
+       & (prefetch_install_state_r inside {e_pf_drain, e_pf_read_tag, e_pf_check_tag,
+                                           e_pf_read_stat, e_pf_check_stat,
+                                           e_pf_invalidate, e_pf_fill, e_pf_publish}));
   logic blocking_req_v_lo;
   always_comb
     begin
@@ -1041,6 +1211,7 @@ module bp_uce
       tag_mem_pkt_v_o     = '0;
       data_mem_pkt_cast_o = '0;
       data_mem_pkt_v_o    = '0;
+      fsm_data_mem_claim  = 1'b0;
       stat_mem_pkt_cast_o = '0;
       stat_mem_pkt_v_o    = '0;
 
@@ -1237,6 +1408,8 @@ module bp_uce
                                 : (retained_buffer_p & retained_enable_i & miss_load_v_li & ~retained_clear)
                                   ? e_retained_lookup : e_send_critical
                       : cache_req_v_i ? e_backoff : state_r;
+            if (cache_req_yumi_o & ~prefetch_v_li & imerge_hit)
+              state_n = e_imerge_done;
             end
           end
 
@@ -1320,6 +1493,16 @@ module bp_uce
             state_n = cache_req_metadata.dirty ? e_writeback_write_req : e_ready;
           end
         end
+
+        e_imerge_done:
+          // The replay slot published this line while the demand was held.
+          // Complete the miss without a refill once its metadata is resident.
+          if (cache_req_metadata_v) begin
+            cache_req_critical_o = 1'b1;
+            cache_req_last_o = 1'b1;
+            cache_req_done = 1'b1;
+            state_n = e_ready;
+          end
 
         e_send_critical:
           if (miss_v_r)
@@ -1514,10 +1697,12 @@ module bp_uce
       // admit the next worker's line while the current worker's register or
       // data refill is outstanding.  A same-line demand remains deferred
       // until its hint has been issued, preventing duplicate ownership.
-      if (prefetch_p & prefetch_issue_v
-          // Retained data mode must not replace an already selected ordinary
-          // nonblocking write with a preview read and still retire its FIFO.
-          & (!retained_buffer_p | ~(is_ready & nonblocking_v_r))
+      if (prefetch_p & prefetch_issue_v & ~replay_issue_throttle_i
+          // Never replace an already selected ordinary nonblocking write
+          // with a hint read: the write's FIFO entry would still retire,
+          // silently dropping the store (seen as lost uncached I/O bytes
+          // when replay ran without the retained buffer).
+          & ~(is_ready & nonblocking_v_r)
           & ((is_ready | is_read_request | is_uc_read_wait | is_writeback_read)
              & ~prefetch_demand_match
              | (is_send_critical & miss_v_r & prefetch_demand_match))
@@ -1547,10 +1732,22 @@ module bp_uce
       // Narrow detached replies bypass L1 replacement. Each returned word is
       // written into the D$ side buffer and therefore never locks the cache
       // SRAMs or blocks an unrelated hit.
+      //
+      // The ordinary FSM may already own the cache data port this cycle for a
+      // request not tied to the reverse stream (the victim read of a dirty
+      // eviction or clean). A detached reply must never replace that packet:
+      // the D-cache accepts advisory-buffer writes unconditionally, so the FSM
+      // would see its read acknowledged although the SRAM was never read, and
+      // write back stale dirty_data_r under the victim's tag (observed as
+      // corrupted DRAM lines with an early-triggered replay at cap 8).
+      fsm_data_mem_claim = data_mem_pkt_v_o;
       if (!prefetch_full_line_p && prefetch_response) begin
         if (inval_v_li | prefetch_cancel_r[prefetch_response_slot]
             | prefetch_preview_r[prefetch_response_slot]) begin
           prefetch_response_yumi = 1'b1;
+        end else if (fsm_data_mem_claim) begin
+          // The narrow reply is the only copy; hold it until the port frees.
+          prefetch_response_yumi = 1'b0;
         end else begin
           data_mem_pkt_cast_o = '0;
           data_mem_pkt_cast_o.opcode = e_cache_data_mem_prefetch;
@@ -1573,6 +1770,9 @@ module bp_uce
           // locked normal-resident scan authorizes retained publication.
           // Never forward a narrow sector or install directly into L1 here.
           prefetch_response_yumi = 1'b1;
+        end else if (prefetch_side_buffer_p & fsm_data_mem_claim) begin
+          // The side buffer holds the only copy of this beat; hold it.
+          prefetch_response_yumi = 1'b0;
         end else if (prefetch_side_buffer_p) begin
           // The I-cache advisory store already assembles a tagged line and
           // keeps it invisible until every beat is present. Stream replies
@@ -1587,7 +1787,11 @@ module bp_uce
             = 1'b1 << prefetch_fill_count_r[prefetch_response_slot];
           data_mem_pkt_v_o = 1'b1;
           prefetch_response_yumi = data_mem_pkt_yumi_i;
-        end else if (prefetch_critical_forward_p & prefetch_response_critical) begin
+        end else if (prefetch_critical_forward_p & prefetch_response_critical
+                     & ~fsm_data_mem_claim) begin
+          // The sector forward is only a hint (the beat is also captured in
+          // its slot), so it is skipped rather than stalled when the FSM owns
+          // the data port.
           data_mem_pkt_cast_o = '0;
           data_mem_pkt_cast_o.opcode = e_cache_data_mem_prefetch;
           data_mem_pkt_cast_o.addr = prefetch_response_addr;
@@ -1604,13 +1808,21 @@ module bp_uce
       // become idle: a busy-at-first-beat decision drops the entire packet.
       if (prefetch_install_state_r == e_pf_drop)
         prefetch_response_yumi = prefetch_response;
+      // A replay reply that matches no valid, issued slot has no owner and is
+      // never consumed by any branch above. Left at the head of the shared
+      // reverse stream it blocks every later reply, including an ordinary
+      // miss waiting in e_read_wait (board freezes on 12-lane images r20/r21:
+      // I-UCE in e_read_wait, fsm_rev_v with payload.prefetch set, ready low,
+      // HP0 idle). Replay data is advisory, so drain and drop it.
+      if (prefetch_response_orphan)
+        prefetch_response_yumi = 1'b1;
 
       // Ordinary requests remain held throughout installation. Once victim
       // selection is complete, new detached hints may allocate alongside
       // background fill writes; their metadata read naturally arbitrates with
       // publication through the D-cache SRAM handshakes.
       if (prefetch_install_owned
-          & ~(prefetch_demand_priority_p & cache_req_v_i)) begin
+          & ~demand_prio) begin
         if (prefetch_install_lock | ~prefetch_v_li)
           cache_req_yumi_o = 1'b0;
         cache_req_critical_o = 1'b0;
@@ -1635,6 +1847,12 @@ module bp_uce
             tag_mem_pkt_cast_o.index = prefetch_addr_r[prefetch_install_slot_r][block_offset_width_lp+:index_width_lp];
             tag_mem_pkt_cast_o.way_id = prefetch_install_probe_way_r;
             tag_mem_pkt_v_o = 1'b1;
+            if (prefetch_fast_scan_lp) begin
+              stat_mem_pkt_cast_o.opcode = e_cache_stat_mem_read;
+              stat_mem_pkt_cast_o.index = prefetch_addr_r[prefetch_install_slot_r][block_offset_width_lp+:index_width_lp];
+              stat_mem_pkt_cast_o.way_id = prefetch_way_r[prefetch_install_slot_r];
+              stat_mem_pkt_v_o = 1'b1;
+            end
           end
           e_pf_read_stat: begin
             stat_mem_pkt_cast_o.opcode = e_cache_stat_mem_read;
@@ -1657,7 +1875,7 @@ module bp_uce
             data_mem_pkt_cast_o.index = prefetch_addr_r[prefetch_install_slot_r][block_offset_width_lp+:index_width_lp];
             data_mem_pkt_cast_o.way_id = prefetch_way_r[prefetch_install_slot_r];
             data_mem_pkt_cast_o.data = prefetch_install_line_r[prefetch_install_count_r];
-            data_mem_pkt_cast_o.fill_index = 1'b1 << prefetch_install_count_r;
+            data_mem_pkt_cast_o.fill_index = prefetch_wide_fill_lp ? '1 : (1'b1 << prefetch_install_count_r);
             data_mem_pkt_v_o = prefetch_install_full;
           end
           e_pf_publish: begin
@@ -1712,7 +1930,11 @@ module bp_uce
                 e_pf_read_stat,e_pf_check_stat,e_pf_invalidate,e_pf_fill,e_pf_publish})
           & ~(retained_insert_owned_r & retained_insert_pf_r)) begin
         prefetch_install_state_r <= e_pf_drop;
-      end else if (prefetch_demand_priority_p & cache_req_v_i
+      end else if (replay_install_write_conflict
+          & (prefetch_install_state_r inside {e_pf_drain,e_pf_read_tag,e_pf_check_tag,
+                e_pf_read_stat,e_pf_check_stat,e_pf_invalidate,e_pf_fill,e_pf_publish})) begin
+        prefetch_install_state_r <= e_pf_drop;
+      end else if (demand_prio
           & (prefetch_install_state_r != e_pf_idle)
           // Once the first advisory-buffer beat is visible, finish the
           // four-beat line atomically. Aborting here would strand a partial
@@ -1734,8 +1956,9 @@ module bp_uce
           prefetch_install_probe_way_r <= '0;
           prefetch_install_clean_r <= 1'b0;
           prefetch_install_drain_r <= '0;
-          prefetch_install_state_r <= prefetch_side_buffer_p ? e_pf_fill : e_pf_drain;
-        end else if (prefetch_install_begin & cache_req_v_r) begin
+          prefetch_install_state_r <= prefetch_side_buffer_p ? e_pf_fill
+            : install_drain_p ? e_pf_drain : e_pf_read_tag;
+        end else if (prefetch_install_begin & prefetch_install_drop_for_demand) begin
           // A demand already resident in the UCE may be waiting for this same
           // replay line. It cannot withdraw and recompute its cache hit like a
           // request held at the LCE boundary, while installation cannot take
@@ -1747,7 +1970,7 @@ module bp_uce
           prefetch_install_clean_r <= 1'b0;
           prefetch_install_drain_r <= '0;
           prefetch_install_state_r <= e_pf_drop;
-        end else if (prefetch_install_begin & ~prefetch_install_safe_to_wait) begin
+        end else if (prefetch_install_begin & prefetch_install_drop_unsafe) begin
           // Do not hold an ordinary response behind an advisory reply. Local
           // cache-pipeline conflicts are transient and retain the packet;
           // an ordinary outstanding credit or malformed size must drain it.
@@ -1759,17 +1982,29 @@ module bp_uce
           prefetch_install_state_r <= e_pf_drop;
         end
         e_pf_drain: begin
-          // cache_req_lock_o disables new TL entries. Existing TL/TV stages
-          // drain in two cycles; the two-entry write buffer then drains in at
-          // most two more (no new TL reads compete with wbuf_yumi_li). No slow
-          // data/tag/stat operations or critical-response snoops run here.
+          // cache_req_lock_o disables new TL entries. In the D-cache, existing
+          // TL/TV stages drain in two cycles and the two-entry write buffer in
+          // at most two more (no new TL reads compete with wbuf_yumi_li). The
+          // I-cache instead freezes TL/TV under the lock and refetches any
+          // fetch that may observe this installation (install_stale_*). No
+          // slow data/tag/stat operations or critical-response snoops run here.
           prefetch_install_drain_r <= prefetch_install_drain_r + 1'b1;
           if (&prefetch_install_drain_r)
             prefetch_install_state_r <= e_pf_read_tag;
         end
-        e_pf_read_tag: if (tag_mem_pkt_v_o & tag_mem_pkt_yumi_i)
+        e_pf_read_tag: if (tag_mem_pkt_v_o & tag_mem_pkt_yumi_i
+                           & (~prefetch_fast_scan_lp | (stat_mem_pkt_v_o & stat_mem_pkt_yumi_i)))
           prefetch_install_state_r <= e_pf_check_tag;
-        e_pf_check_tag: begin
+        e_pf_check_tag: if (prefetch_fast_scan_lp & ~retained_buffer_p) begin
+          // Synchronous results of the accepted tag-row and stat reads.
+          if (prefetch_install_row_match)
+            prefetch_install_state_r <= e_pf_drop;
+          else begin
+            prefetch_install_clean_r <= prefetch_install_way_available;
+            prefetch_install_state_r <= prefetch_install_way_available
+              ? e_pf_invalidate : e_pf_drop;
+          end
+        end else begin
           // Direct physical replay bypasses the ordinary I-cache tag lookup.
           // Installing an already-resident line into a second way would make
           // the hit vector non-one-hot and can select corrupt instructions.
@@ -1803,7 +2038,8 @@ module bp_uce
                           == (prefetch_side_buffer_p
                               ? e_cache_data_mem_prefetch
                               : e_cache_data_mem_write))) begin
-          if (prefetch_install_count_r == fill_cnt_width_lp'(block_size_in_fill_lp-1))
+          if (prefetch_wide_fill_lp
+              | (prefetch_install_count_r == fill_cnt_width_lp'(block_size_in_fill_lp-1)))
             prefetch_install_state_r <= prefetch_side_buffer_p ? e_pf_idle : e_pf_publish;
           else
             prefetch_install_count_r <= prefetch_install_count_r + 1'b1;
@@ -1812,6 +2048,13 @@ module bp_uce
           if (retained_buffer_p) begin
             if (retained_insert_owned_r & retained_insert_pf_r & retained_insert_done_i)
               prefetch_install_state_r <= e_pf_idle;
+          end else if (prefetch_install_chain) begin
+            prefetch_install_slot_r <= prefetch_chain_slot;
+            prefetch_install_count_r <= '0;
+            prefetch_install_probe_way_r <= '0;
+            prefetch_install_clean_r <= 1'b0;
+            prefetch_install_drain_r <= '0;
+            prefetch_install_state_r <= e_pf_read_tag;
           end else if (tag_mem_pkt_v_o & tag_mem_pkt_yumi_i & stat_mem_pkt_yumi_i)
             prefetch_install_state_r <= e_pf_idle;
         end
@@ -1840,7 +2083,11 @@ module bp_uce
       // Keep every prefetch slot field in this sequential process. Some FPGA
       // synthesis flows do not merge disjoint indexed writes to an unpacked
       // array when they originate in separate always_ff blocks.
-      if (prefetch_install_state_r == e_pf_check_stat)
+      // Latch the victim chosen from the accepted stat read; the fast scan
+      // makes that decision in check_tag instead of check_stat.
+      if ((prefetch_install_state_r == e_pf_check_stat)
+          | (prefetch_fast_scan_lp & ~retained_buffer_p
+             & (prefetch_install_state_r == e_pf_check_tag)))
         prefetch_way_r[prefetch_install_slot_r] <= prefetch_install_way;
       if (cache_req_metadata_v_i & prefetch_metadata_pending_v_r) begin
         prefetch_metadata_pending_v_r <= 1'b0;
@@ -2008,6 +2255,38 @@ module bp_uce
         end
       end
 
+      // With demand priority, the installer never starts while a demand is
+      // presented, yet a same-line miss is held at the boundary until the
+      // live hint retires: neither can proceed. A cache that cannot recompute
+      // its hit while held (the I-cache) must not have the hint publish under
+      // the held miss either. Retire the matching hint instead; the demand
+      // then refills the line itself. A slot already owned by the installer
+      // is dropped by the installer's own demand-priority path.
+      if (prefetch_demand_priority_p & (miss_load_v_li | miss_store_v_li)
+          & prefetch_duplicate_v & ~imerge_wait) begin
+        for (int i = 0; i < prefetch_els_p; i++) begin
+          if (prefetch_valid_r[i] & ~prefetch_cancel_r[i]
+              & (prefetch_addr_r[i][paddr_width_p-1:prefetch_match_offset_width_lp]
+                 == cache_req_cast_i.addr[paddr_width_p-1:prefetch_match_offset_width_lp])
+              & ~((prefetch_install_state_r != e_pf_idle)
+                  & (prefetch_install_slot_r == prefetch_slot_width_lp'(i)))) begin
+            if (prefetch_sent_r[i] & ~prefetch_complete_r[i]
+                & ~(prefetch_response_yumi & fsm_rev_last_li
+                    & (prefetch_response_slot == prefetch_slot_width_lp'(i)))) begin
+              prefetch_cancel_r[i] <= 1'b1;
+            end else begin
+              prefetch_valid_r[i] <= 1'b0;
+              prefetch_sent_r[i] <= 1'b0;
+              prefetch_way_v_r[i] <= 1'b0;
+              prefetch_cancel_r[i] <= 1'b0;
+              prefetch_complete_r[i] <= 1'b0;
+              prefetch_preview_r[i] <= 1'b0;
+              prefetch_fill_count_r[i] <= '0;
+            end
+          end
+        end
+      end
+
       if (prefetch_cancel_all) begin
         prefetch_metadata_pending_v_r <= 1'b0;
         prefetch_metadata_pending_allocated_r <= 1'b0;
@@ -2042,7 +2321,7 @@ module bp_uce
   logic retained_borrow_v_r;
   logic [block_width_p-1:0] retained_borrow_snapshot_r;
   wire retained_borrow_fill_selected = (state_r == e_retained_fill)
-    & ~(prefetch_install_owned & ~(prefetch_demand_priority_p & cache_req_v_i));
+    & ~(prefetch_install_owned & ~demand_prio);
   always_ff @(posedge clk_i) begin
     if (reset_i || !retained_buffer_p)
       retained_borrow_v_r <= 1'b0;
@@ -2096,7 +2375,7 @@ module bp_uce
       assert (prefetch_complete_r[prefetch_complete_slot])
         else $error("UCE prefetch installation selected an incomplete fill buffer");
     if (prefetch_install_owned) begin
-      assert ((prefetch_demand_priority_p & cache_req_v_i)
+      assert (demand_prio
               || ((!cache_req_yumi_o || (prefetch_v_li & ~prefetch_install_lock))
               && (!prefetch_install_lock || (!fsm_fwd_v_lo && !prefetch_issue))
               && !cache_req_critical_o && !cache_req_last_o && state_n == state_r))
@@ -2112,7 +2391,10 @@ module bp_uce
         && prefetch_install_state_r inside {e_pf_invalidate, e_pf_fill, e_pf_publish})
       assert (prefetch_install_clean_r)
         else $error("UCE prefetch modifies a victim without a fresh clean decision");
-    if (prefetch_install_state_r == e_pf_check_stat && prefetch_install_way_available)
+    if ((prefetch_install_state_r == e_pf_check_stat
+         || (prefetch_fast_scan_lp && !retained_buffer_p && prefetch_install_state_r == e_pf_check_tag
+             && !prefetch_install_row_match))
+        && prefetch_install_way_available)
       assert (!prefetch_install_stat.dirty[prefetch_install_way]
               && !prefetch_install_reserved_ways[prefetch_install_way])
         else $error("UCE prefetch selected a dirty or reserved install way");
@@ -2162,6 +2444,30 @@ module bp_uce
   always_ff @(negedge clk_i)
     assert(reset_i !== '0 || (writeback_p == 1) || !(state_r inside {e_uc_writeback_evict, e_writeback_evict, e_uc_writeback_write_req, e_writeback_read_wait, e_writeback_write_req}))
       else $error("writethrough cache should not be in writeback states");
+  // synopsys translate_on
+
+  // synopsys translate_off
+  always_ff @(posedge clk_i)
+    if (~reset_i & prefetch_response_orphan & fsm_rev_new_li)
+      $display("UCE_ORPHAN lce=%0d id=%0d valid=%b sent=%b addr=%h t=%0t", lce_id_i,
+               prefetch_response_id, prefetch_valid_r, prefetch_sent_r, fsm_rev_header_li.addr, $time);
+
+  // Sizing a demand/replay merge: a demand miss that finds its line in a
+  // live replay slot is counted by that slot's progress (queued = not yet
+  // sent, inflight = sent but not returned, arrived = data complete, not
+  // installed). With demand priority all three cases refetch from memory.
+  logic dup_seen_r;
+  always_ff @(posedge clk_i) begin
+    dup_seen_r <= (miss_load_v_li | miss_store_v_li) & prefetch_duplicate_v;
+    if ((miss_load_v_li | miss_store_v_li) & prefetch_duplicate_v & ~dup_seen_r)
+      for (int i = 0; i < prefetch_els_p; i++)
+        if (prefetch_valid_r[i] & ~prefetch_cancel_r[i]
+            & (prefetch_addr_r[i][paddr_width_p-1:prefetch_match_offset_width_lp]
+               == cache_req_cast_i.addr[paddr_width_p-1:prefetch_match_offset_width_lp]))
+          $display("UCE_DUP lce=%0d kind=%s addr=%h t=%0t", lce_id_i,
+                   prefetch_complete_r[i] ? "arrived" : prefetch_sent_r[i] ? "inflight" : "queued",
+                   cache_req_cast_i.addr, $time);
+  end
   // synopsys translate_on
 
 endmodule

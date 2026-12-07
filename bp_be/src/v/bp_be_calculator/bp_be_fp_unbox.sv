@@ -54,6 +54,16 @@ module bp_be_fp_unbox
      ,.out(dp_raw_lo)
      );
 
+`ifdef BP_NO_FPU
+  // No FPU: registers hold raw IEEE bits (see bp_be_fp_box). Moves return
+  // them NaN-boxed per the tag; arithmetic operands (no datapath) pass as is.
+  wire [dword_width_gp-1:0] raw_reg = reg_cast_i.rec[0+:dword_width_gp];
+  assign val_o = raw_i
+                 ? (reg_cast_i.tag == e_fp_dp)
+                   ? dp_rec_width_gp'(raw_reg)
+                   : dp_rec_width_gp'({{word_width_gp{1'b1}}, raw_reg[0+:word_width_gp]})
+                 : reg_cast_i.rec;
+`else
   assign val_o = raw_i
                  ? (reg_cast_i.tag == e_fp_dp)
                    ? dp_raw_lo
@@ -61,6 +71,7 @@ module bp_be_fp_unbox
                  : (reg_cast_i.tag != tag_i)
                    ? dp_canonical_rec
                    : dp_rec;
+`endif
 
 endmodule
 

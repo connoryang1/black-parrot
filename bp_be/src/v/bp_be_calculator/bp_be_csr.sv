@@ -119,14 +119,14 @@ module bp_be_csr
    , output logic [1:0]                      icache_retention_mode_o
    , input [dword_width_gp-1:0]              icache_prefix_status_i
    , output logic                            icache_prefix_entry_v_o
-   , output logic [7:0]                      icache_prefix_entry_index_o
+   , output logic [8:0]                      icache_prefix_entry_index_o
    , output logic [paddr_width_p-1:0]        icache_prefix_entry_paddr_o
    , output logic                            icache_prefix_count_v_o
-   , output logic [8:0]                      icache_prefix_count_o
+   , output logic [9:0]                      icache_prefix_count_o
    , output logic                            icache_prefix_trigger_v_o
    , output logic                            icache_prefix_trigger_range_v_o
-   , output logic [7:0]                      icache_prefix_trigger_start_o
-   , output logic [8:0]                      icache_prefix_trigger_count_o
+   , output logic [8:0]                      icache_prefix_trigger_start_o
+   , output logic [9:0]                      icache_prefix_trigger_count_o
    , output logic                            icache_prefix_clear_v_o
 
    // Supervisor physical data preview. The address becomes visible only
@@ -576,7 +576,15 @@ module bp_be_csr
                         ? {{(dword_width_gp-2){1'b0}}, ctx_l1_resp_v_i, ctx_l1_ready_i}
                         : '0;
         12'h805:  // Accepted cache-miss trace control/status
-          csr_data_lo = legacy_context_access_li ? miss_trace_status_i : '0;
+          // Miss counters [62:21] are readable in any mode; trace fields need access.
+          // Without the miss trace, [20:0] carry L2 dirty-filter status instead
+          // (bp_core_minimal) and are readable in any mode too.
+          csr_data_lo = legacy_context_access_li ? miss_trace_status_i
+`ifdef BP_L2_FILTER_STATUS
+                                                 : miss_trace_status_i;
+`else
+                                                 : (miss_trace_status_i & ~dword_width_gp'(21'h1fffff));
+`endif
         12'h806:  // Trace read selector - write-only, reads as 0
           csr_data_lo = '0;
         12'h807:  // Selected trace record
@@ -1105,11 +1113,21 @@ module bp_be_csr
   // choose among preauthorized entries but cannot inject physical addresses.
   assign icache_prefix_entry_v_o = csr_w_v_li & (csr_addr_li == 12'h7c1)
                                     & is_m_mode;
-  assign icache_prefix_entry_index_o = csr_data_li[63:56];
+  // Shared kernel code table size (BP_IPREFIX_ENTRIES, default 256). The
+  // entry index sits at the top of the 7c1 payload, the count at the bottom
+  // of 7c2; a 256-entry build keeps the original bit positions.
+`ifdef BP_IPREFIX_ENTRIES
+  localparam int ipx_els_lp = `BP_IPREFIX_ENTRIES;
+`else
+  localparam int ipx_els_lp = 256;
+`endif
+  localparam int ipx_idx_w_lp = $clog2(ipx_els_lp);
+  localparam int ipx_cnt_w_lp = $clog2(ipx_els_lp+1);
+  assign icache_prefix_entry_index_o = 9'(csr_data_li[63-:ipx_idx_w_lp]);
   assign icache_prefix_entry_paddr_o = csr_data_li[0+:paddr_width_p];
   assign icache_prefix_count_v_o = csr_w_v_li & (csr_addr_li == 12'h7c2)
                                     & is_m_mode;
-  assign icache_prefix_count_o = csr_data_li[8:0];
+  assign icache_prefix_count_o = 10'(csr_data_li[0+:ipx_cnt_w_lp]);
   assign icache_prefix_clear_v_o = icache_prefix_count_v_o
                                     & csr_data_li[dword_width_gp-1];
   // 0x5c1 is global cache state, deliberately absent from context snapshots.
@@ -1125,8 +1143,8 @@ module bp_be_csr
   assign icache_prefix_trigger_v_o = csr_w_v_li & (csr_addr_li == 12'h5c0)
                                       & (is_s_mode | is_m_mode);
   assign icache_prefix_trigger_range_v_o = csr_data_li[63];
-  assign icache_prefix_trigger_start_o = csr_data_li[7:0];
-  assign icache_prefix_trigger_count_o = csr_data_li[16:8];
+  assign icache_prefix_trigger_start_o = 9'(csr_data_li[0+:ipx_idx_w_lp]);
+  assign icache_prefix_trigger_count_o = 10'(csr_data_li[ipx_idx_w_lp+:ipx_cnt_w_lp]);
 
   // The generic decoder rejects U-mode access to this supervisor-custom CSR.
   // Repeat privilege and physical-width checks before the advisory address
@@ -1160,5 +1178,62 @@ module bp_be_csr
       ctx_l1_data_r <= ctx_l1_resp_data_i;
     else if (ctx_l1_data_write_v_li)
       ctx_l1_data_r <= csr_data_li;
+
+`ifdef BP_REPLAY_EVLOG
+  // Simulation-only window markers for the replay event log: software writes
+  // distinct values to mscratch at switch-window edges. Same free-running
+  // cycle count as the cache REPLAYSTATS/EV logs.
+  longint unsigned ev_cycles = 0;
+  logic [dword_width_gp-1:0] ev_mscratch_r, ev_mepc_r, ev_mcause_r;
+  logic [vaddr_width_p-1:0] ev_ring_pc [32];
+  logic [31:0] ev_ring_instr [32];
+  logic [1:0] ev_ring_flags [32];
+  longint unsigned ev_ring_cyc [32];
+  logic [4:0] ev_ring_ptr = '0;
+  logic ev_dumped = 1'b0;
+  always_ff @(posedge clk_i) begin
+    ev_cycles <= ev_cycles + 1;
+    ev_mscratch_r <= mscratch_lo;
+    ev_mepc_r <= dword_width_gp'(mepc_lo);
+    ev_mcause_r <= dword_width_gp'(mcause_lo);
+    // Traps (and software writes) to the M-mode trap registers.
+    if (~reset_i && ((dword_width_gp'(mepc_lo) != ev_mepc_r) || (dword_width_gp'(mcause_lo) != ev_mcause_r)))
+      $display("EV T %0d mcause=%h mepc=%h mtval=%h", ev_cycles, mcause_lo, mepc_lo, mtval_lo);
+    if (~reset_i && (mscratch_lo != ev_mscratch_r))
+      $display("EV M %0d %h", ev_cycles, mscratch_lo);
+    // Zero-perturbation window edges: every retired read of the global cycle
+    // CSR (the benchmarks' own t0/t1/t2 timestamps).
+    if (~reset_i && retire_pkt_cast_i.instret
+        && (retire_pkt_cast_i.instr.t.itype.opcode == 7'b1110011)
+        && (csr_addr_li == `CSR_ADDR_GLOBAL_CYCLE))
+      $display("EV C %0d", ev_cycles);
+    // Ring of the last 32 commit-stage packets (any outcome), dumped when
+    // control reaches the bare-metal entry point after start-up.
+    if (~reset_i && (commit_pkt_cast_o.instret || commit_pkt_cast_o.exception)) begin
+      ev_ring_pc[ev_ring_ptr] <= commit_pkt_cast_o.pc;
+      ev_ring_instr[ev_ring_ptr] <= commit_pkt_cast_o.instr;
+      ev_ring_flags[ev_ring_ptr] <= {commit_pkt_cast_o.exception, commit_pkt_cast_o.instret};
+      ev_ring_cyc[ev_ring_ptr] <= ev_cycles;
+      ev_ring_ptr <= ev_ring_ptr + 1'b1;
+    end
+    if (~reset_i && (ev_cycles > 1500000) && (commit_pkt_cast_o.pc >= vaddr_width_p'(32'h8000_0000)) && (commit_pkt_cast_o.pc < vaddr_width_p'(32'h8000_0112))
+        && (commit_pkt_cast_o.instret || commit_pkt_cast_o.exception) && !ev_dumped) begin
+      ev_dumped <= 1'b1;
+      for (int i = 0; i < 32; i++)
+        $display("EV R %0d pc=%h instr=%h exc=%0d ret=%0d", ev_ring_cyc[5'(ev_ring_ptr + i)],
+                 ev_ring_pc[5'(ev_ring_ptr + i)], ev_ring_instr[5'(ev_ring_ptr + i)],
+                 ev_ring_flags[5'(ev_ring_ptr + i)][1], ev_ring_flags[5'(ev_ring_ptr + i)][0]);
+    end
+    // Control reaching the bare-metal entry point after start-up (a restart
+    // through a corrupted return address does not trap).
+    if (~reset_i && commit_pkt_cast_o.instret && (ev_cycles > 100000)
+        && (commit_pkt_cast_o.npc >= vaddr_width_p'(32'h8000_0000))
+        && (commit_pkt_cast_o.npc < vaddr_width_p'(32'h8000_0240))
+        && !((commit_pkt_cast_o.pc >= vaddr_width_p'(32'h8000_0000))
+             && (commit_pkt_cast_o.pc < vaddr_width_p'(32'h8000_0240))))
+      $display("EV J %0d pc=%h npc=%h instr=%h", ev_cycles, commit_pkt_cast_o.pc,
+               commit_pkt_cast_o.npc, commit_pkt_cast_o.instr);
+  end
+`endif
 
 endmodule

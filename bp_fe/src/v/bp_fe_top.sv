@@ -91,11 +91,16 @@ module bp_fe_top
    , input                                            tag_mem_pkt_v_i
    , output logic                                     tag_mem_pkt_yumi_o
    , output logic [icache_tag_info_width_lp-1:0]      tag_mem_o
+   , output logic [icache_assoc_p*(icache_tag_info_width_lp+1)-1:0] tag_row_o
+   , input [icache_block_width_p-1:0]                 fill_line_i
 
    , input [icache_stat_mem_pkt_width_lp-1:0]         stat_mem_pkt_i
    , input                                            stat_mem_pkt_v_i
    , output logic                                     stat_mem_pkt_yumi_o
    , output logic [icache_stat_info_width_lp-1:0]     stat_mem_o
+
+   // Fetch privilege, for the hardware replay recorder's kernel-code filter.
+   , output logic [rv64_priv_width_gp-1:0]           fetch_priv_o
    );
 
   `declare_bp_core_if(vaddr_width_p, paddr_width_p, asid_width_p, branch_metadata_fwd_width_p);
@@ -382,6 +387,8 @@ module bp_fe_top
      ,.tag_mem_pkt_v_i(tag_mem_pkt_v_i)
      ,.tag_mem_pkt_yumi_o(tag_mem_pkt_yumi_o)
      ,.tag_mem_o(tag_mem_o)
+     ,.tag_row_o(tag_row_o)
+     ,.fill_line_i(fill_line_i)
 
      ,.stat_mem_pkt_v_i(stat_mem_pkt_v_i)
      ,.stat_mem_pkt_i(stat_mem_pkt_i)
@@ -543,5 +550,27 @@ module bp_fe_top
      ,.state_reset_v_o(state_reset_v_lo)
      ,.ctxtsw_ready_o(ctxtsw_ready_o)
      );
+
+`ifdef BP_REPLAY_EVLOG
+  // Simulation-only fetch trace over a cycle window (+evq_lo=/+evq_hi=),
+  // same free-running cycle count as the other EV logs.
+  longint unsigned evq_cycles = 0, evq_lo = 0, evq_hi = 0;
+  initial begin
+    void'($value$plusargs("evq_lo=%d", evq_lo));
+    void'($value$plusargs("evq_hi=%d", evq_hi));
+  end
+  always_ff @(posedge clk_i) begin
+    evq_cycles <= evq_cycles + 1;
+    if (~reset_i && (evq_cycles >= evq_lo) && (evq_cycles < evq_hi))
+      $display("EV Q %0d iv=%b iy=%b ipc=%h | hit=%b miss=%b y=%b lock=%b d=%h | if2h=%b if2m=%b if2y=%b if2pc=%h | rd=%b rpc=%h rres=%b rins=%h | av=%b apc=%h ains=%h ap=%b ay=%b",
+        evq_cycles, icache_v_li, icache_yumi_lo, icache_pkt_li.vaddr,
+        icache_hit_v_lo, icache_miss_v_lo, icache_yumi_li, cache_req_lock_i, icache_data_lo,
+        if2_hit_v_lo, if2_miss_v_lo, if2_yumi_li, if2_pc_lo,
+        redirect_v_li, redirect_pc_li, redirect_resume_li, redirect_instr_li,
+        assembled_v_lo, assembled_pc_lo, assembled_instr_lo, assembled_partial_lo, assembled_yumi_li);
+  end
+`endif
+
+  assign fetch_priv_o = shadow_priv_r;
 
 endmodule

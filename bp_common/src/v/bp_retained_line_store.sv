@@ -144,8 +144,59 @@ module bp_retained_line_store
     wire last_slot;
     wire [set_width_lp-1:0] inv_set = set_width_lp'(invalidate_addr_i[lane] >> 6)
                                                     & set_width_lp'(sets_p-1);
-    wire set_kill = invalidate_v_i[lane] && (inv_set == set_r);
-    wire wrap = (state_r != e_clear) && invalidate_v_i[lane]
+
+    // Shadow tag filter. A distributed copy of {valid, tag} mirrors EVERY
+    // tag-RAM write (publication, replacement invalidation and clear sweep),
+    // so it is a superset of the lines the epoch-qualified tag RAM can report
+    // valid: epoch-retired lines may still look valid here, never the reverse.
+    // "No shadow match" is therefore exact. It is used twice:
+    //  * a lookup with no shadow match answers miss immediately instead of
+    //    scanning every way through the synchronous tag port;
+    //  * a store invalidates its set only if it may match a published line, or
+    //    if any operation is in flight (an unpublished insert or held response
+    //    still uses the original conservative same-set kill). This replaces
+    //    collateral loss from unrelated stores without changing the protocol.
+    // Insert acceptance still refuses any same-cycle raw invalidation.
+    // Both lanes carry the filter: D uses it for exact store invalidation and
+    // one-cycle lookup misses; I (no store invalidations) for one-cycle
+    // lookup misses, removing the serial way scan from every I-cache miss.
+    logic shadow_lookup_hit, shadow_inv_hit;
+    if (lines_lp != 0) begin : shadow_filter
+      wire [set_width_lp-1:0] lookup_set
+        = set_width_lp'(lookup_addr_i[lane] >> 6) & set_width_lp'(sets_p-1);
+      wire [tag_width_lp-1:0] lookup_ptag = tag_width_lp'(lookup_addr_i[lane] >> (6+set_bits_lp));
+      wire [tag_width_lp-1:0] inv_ptag = tag_width_lp'(invalidate_addr_i[lane] >> (6+set_bits_lp));
+      // One sets-deep RAM per way (slot = way*sets + set), so each way needs
+      // only its own two read ports. A single lines-deep array would be
+      // replicated for every way's read port.
+      logic [ways_lp-1:0] way_lookup_hit, way_inv_hit;
+      for (genvar w = 0; w < ways_lp; w++) begin : shadow_way
+        (* ram_style = "distributed" *) logic [tag_width_lp:0] mem [sets_p];
+        wire write_v = tag_v[lane] && tag_w[lane] && (lines_lp != 0)
+          && ((int'(local_tag_addr) >> set_bits_lp) == w);
+        always_ff @(posedge clk_i[lane])
+          if (write_v)
+            // Packed tag_info_s is {valid, epoch, tag}.
+            mem[set_width_lp'(local_tag_addr) & set_width_lp'(sets_p-1)]
+              <= {tag_wdata[lane][tag_bits_lp-1], tag_wdata[lane][tag_width_lp-1:0]};
+        wire [tag_width_lp:0] lookup_e = mem[lookup_set];
+        wire [tag_width_lp:0] inv_e = mem[inv_set];
+        assign way_lookup_hit[w] = (w*sets_p + int'(lookup_set) < lines_lp)
+          && lookup_e[tag_width_lp] && (lookup_e[tag_width_lp-1:0] == lookup_ptag);
+        assign way_inv_hit[w] = (w*sets_p + int'(inv_set) < lines_lp)
+          && inv_e[tag_width_lp] && (inv_e[tag_width_lp-1:0] == inv_ptag);
+      end
+      assign shadow_lookup_hit = |way_lookup_hit;
+      assign shadow_inv_hit = |way_inv_hit;
+    end else begin : no_shadow_filter
+      assign shadow_lookup_hit = 1'b1;
+      assign shadow_inv_hit = 1'b1;
+    end
+    wire inv_v = invalidate_v_i[lane]
+      && (shadow_inv_hit || (state_r != e_idle) || resp_v_r);
+
+    wire set_kill = inv_v && (inv_set == set_r);
+    wire wrap = (state_r != e_clear) && inv_v
                   && (&inv_epoch) && (lines_lp != 0);
     wire clear_now = clear_i[lane] || wrap;
     // The idle insert capture and active tag comparison never use their epoch
@@ -165,7 +216,7 @@ module bp_retained_line_store
     // Small/disabled partitions retain all-set reset and unused-set wrap rules.
     if ((lane != 0) && (lines_lp >= sets_p)) begin : distributed_epochs
       wire epoch_write_v = !reset_i[lane]
-        && ((state_r == e_clear) || (!clear_now && invalidate_v_i[lane]));
+        && ((state_r == e_clear) || (!clear_now && inv_v));
       wire [set_width_lp-1:0] epoch_write_addr
         = (state_r == e_clear) ? clear_set : inv_set;
       wire [epoch_width_p-1:0] epoch_write_data
@@ -185,7 +236,7 @@ module bp_retained_line_store
       always_ff @(posedge clk_i[lane]) begin
         if (reset_i[lane] || clear_now)
           for (int s = 0; s < sets_p; s++) epochs_r[s] <= '0;
-        else if (invalidate_v_i[lane] && (state_r != e_clear))
+        else if (inv_v && (state_r != e_clear))
           epochs_r[inv_set] <= epochs_r[inv_set] + 1'b1;
       end
     end
@@ -307,7 +358,9 @@ module bp_retained_line_store
                 set_r <= set_width_lp'(lookup_addr_i[lane] >> 6) & set_width_lp'(sets_p-1);
                 ptag_r <= tag_width_lp'(lookup_addr_i[lane] >> (6+set_bits_lp));
                 slot_r <= local_addr_width_lp'((lookup_addr_i[lane] >> 6) & paddr_width_p'(sets_p-1));
-                if ((lines_lp == 0) || (int'((lookup_addr_i[lane] >> 6) & paddr_width_p'(sets_p-1)) >= lines_lp)) begin
+                if ((lines_lp == 0) || (int'((lookup_addr_i[lane] >> 6) & paddr_width_p'(sets_p-1)) >= lines_lp)
+                    || !shadow_lookup_hit) begin
+                  // Exact miss: no published line in this set can match.
                   resp_v_r <= 1'b1; resp_hit_r <= 1'b0;
                 end else state_r <= e_lookup_tag;
               end else if (insert_v_i[lane] && insert_ready_o[lane]) begin
