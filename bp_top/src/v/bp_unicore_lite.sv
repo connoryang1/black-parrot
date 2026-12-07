@@ -226,10 +226,19 @@ module bp_unicore_lite
     else $error("BP_REPLAY_HWREC_UCODE needs BP_IPREFIX_ENTRIES=1024");
   wire k_itrig = icache_prefix_trigger_v_lo | dcache_replay_follow_trigger_lo;
   wire i_busy = icache_prefix_status_lo[1];
+  // BP_REPLAY_TRAPCTX: a D trigger with payload bit 3 only closes the open
+  // recording window (the synthesizer's end-of-kernel-episode pulse); it
+  // neither replays nor counts toward learning.
+`ifdef BP_REPLAY_TRAPCTX
+  wire d_xclose_v = dcache_replay_trigger_v_lo & dcache_replay_payload_lo[3];
+`else
+  wire d_xclose_v = 1'b0;
+`endif
+  wire d_trig_v = dcache_replay_trigger_v_lo & ~d_xclose_v;
 `ifdef BP_REPLAY_HWREC
   localparam int line_lsb_lp = $clog2(dcache_block_width_p/8);
   localparam int iline_lsb_lp = $clog2(icache_block_width_p/8);
-  wire d_trig = dcache_replay_trigger_v_lo;
+  wire d_trig = d_trig_v;
   wire [1:0] d_tslot = dcache_replay_payload_lo[1:0];
   wire i_trig = icache_prefix_trigger_v_lo | dcache_replay_follow_trigger_lo;
   wire d_miss_n = dcache_req_v_lo & dcache_req_yumi_li
@@ -285,7 +294,7 @@ module bp_unicore_lite
   wire [hwrec_d_cnt_w_lp-1:0] d_lim = (d_cap_r[d_rec_slot_r] == '0)
     ? hwrec_d_cnt_w_lp'(dreplay_entries_p) : d_cap_r[d_rec_slot_r];
   wire d_full = d_rec_v_r & (d_rec_idx_r == d_lim);
-  wire d_close = d_rec_v_r & (d_trig | d_full);
+  wire d_close = d_rec_v_r & (d_trig | d_xclose_v | d_full);
   wire d_open = d_trig & (d_trig_cnt_r[d_tslot] == 2'(hwrec_learn_at_lp));
   // windows left for each slot after a closing window updates its own count
   wire [1:0] d_close_left = d_full ? 2'd0 : (~d_app_r ? 2'(hwrec_d_append_lp) : d_left_r[d_rec_slot_r]);
@@ -1180,7 +1189,7 @@ module bp_unicore_lite
      ,.config_write_count_i(hwrec_d_config_v ? hwrec_d_count : dreplay_count_wide[0+:dreplay_count_w_lp])
      ,.config_write_delay_i(hwrec_d_config_v ? 16'd0 : dcache_replay_payload_lo[23:8])
      ,.config_write_gap_i(hwrec_d_config_v ? 8'd0 : dcache_replay_payload_lo[31:24])
-     ,.trigger_v_i(dcache_replay_trigger_v_lo)
+     ,.trigger_v_i(d_trig_v)
      ,.trigger_slot_i(dcache_replay_payload_lo[1:0])
      ,.trigger_follow_i(dcache_replay_payload_lo[2])
      ,.replay_v_o(dcache_replay_v_lo)

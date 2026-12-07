@@ -1140,9 +1140,11 @@ module bp_be_csr
     & retire_pkt_cast_i.instret & (csr_addr_li == 12'h5c2)
     & (is_s_mode | is_m_mode);
   assign retained_control_o = csr_data_li[3:0];
-  assign icache_prefix_trigger_v_o = csr_w_v_li & (csr_addr_li == 12'h5c0)
-                                      & (is_s_mode | is_m_mode);
-  assign icache_prefix_trigger_range_v_o = csr_data_li[63];
+  wire sw_itrig_v = csr_w_v_li & (csr_addr_li == 12'h5c0)
+                    & (is_s_mode | is_m_mode);
+  logic tc_itrig_v;
+  assign icache_prefix_trigger_v_o = sw_itrig_v | tc_itrig_v;
+  assign icache_prefix_trigger_range_v_o = sw_itrig_v & csr_data_li[63];
   assign icache_prefix_trigger_start_o = 9'(csr_data_li[0+:ipx_idx_w_lp]);
   assign icache_prefix_trigger_count_o = 10'(csr_data_li[ipx_idx_w_lp+:ipx_cnt_w_lp]);
 
@@ -1163,13 +1165,169 @@ module bp_be_csr
   assign dcache_replay_entry_v_o = csr_w_v_li & retire_pkt_cast_i.instret
                                     & (csr_addr_li == 12'h9c1)
                                     & (is_s_mode | is_m_mode);
-  assign dcache_replay_config_v_o = csr_w_v_li & retire_pkt_cast_i.instret
-                                     & (csr_addr_li == 12'h9c2)
-                                     & (is_s_mode | is_m_mode);
-  assign dcache_replay_trigger_v_o = csr_w_v_li & retire_pkt_cast_i.instret
-                                      & (csr_addr_li == 12'h9c3)
-                                      & (is_s_mode | is_m_mode);
+  wire sw_dconfig_v = csr_w_v_li & retire_pkt_cast_i.instret
+                      & (csr_addr_li == 12'h9c2)
+                      & (is_s_mode | is_m_mode);
+  wire sw_dtrig_v = csr_w_v_li & retire_pkt_cast_i.instret
+                    & (csr_addr_li == 12'h9c3)
+                    & (is_s_mode | is_m_mode);
+
+  // Trap-inferred service contexts (BP_REPLAY_TRAPCTX): the hardware fires
+  // the replay triggers that a replay-aware kernel would otherwise issue,
+  // from architectural events alone, so an unmodified Linux gets per-thread
+  // kernel and user footprint replay. A U-mode ecall is the call into the
+  // kernel "service context"; sret to U is the return.
+  //  - Caller identity: sscratch at the ecall. RISC-V Linux keeps the current
+  //    task_struct pointer there while in U mode (entry.S swaps it with tp),
+  //    and writes it back before sret, so it also names the returning task.
+  //  - Hot filter: only an ecall site (epc) seen tc_hot_lp times fires, so
+  //    boot/setup syscalls neither trigger nor train the recorders.
+  //  - Context table: two task tags map to replay slots t (user data/code)
+  //    and 2+t (kernel data); allocating a slot to a new task relearns both.
+  //  - At a hot ecall by t: shared kernel-code trigger, then kernel slot 2+t
+  //    (its learning window is the kernel episode, ecall to sret).
+  //  - At sret to a task other than the one running before (a switch-in):
+  //    that task's user slot (which also closes the kernel window).
+  //  - At sret back to the same task: once per run, the user slot of the task
+  //    t last handed the CPU to (learned at switch-in), i.e. the likely
+  //    wakee, for lead time; otherwise a close-only pulse (payload bit 3) that
+  //    ends the kernel window without a replay.
+  // Software owns the triggers once it issues one (sticky): a replay-aware
+  // kernel (0x9c3 writes) disables the synthesizer.
+`ifdef BP_REPLAY_TRAPCTX
+  localparam int tc_hot_lp = 8;
+  localparam int tc_tw_lp = 36;
+  localparam int tc_ew_lp = 31;
+  wire tc_ecall = exception_v_lo & exception_ecode_v_li & (exception_ecode_li == 4'd8)
+                  & ~is_debug_mode;
+  wire tc_sret_u = retire_pkt_cast_i.special.sret & ~exception_v_lo & ~interrupt_v_lo
+                   & (priv_mode_n == `PRIV_MODE_U);
+  wire [tc_tw_lp-1:0] tc_task = sscratch_lo[4+:tc_tw_lp];
+  wire [tc_ew_lp-1:0] tc_epc = tc_ew_lp'(apc_r[vaddr_width_p-1:1]);
+  logic tc_off_r;
+  // ecall-site hot filter
+  logic [3:0] tc_ev_r;
+  logic [3:0][tc_ew_lp-1:0] tc_epc_r;
+  logic [3:0][3:0] tc_ecnt_r;
+  logic [1:0] tc_erep_r;
+  logic [3:0] tc_ehit;
+  logic [1:0] tc_ei;
+  always_comb begin
+    tc_ei = '0;
+    for (int i = 0; i < 4; i++) begin
+      tc_ehit[i] = tc_ev_r[i] & (tc_epc_r[i] == tc_epc);
+      if (tc_ehit[i]) tc_ei = 2'(i);
+    end
+  end
+  wire tc_hot = tc_ecall & ~tc_off_r & (|tc_ehit) & (tc_ecnt_r[tc_ei] >= 4'(tc_hot_lp-1));
+  // task -> context slot
+  logic [1:0] tc_tv_r;
+  logic [1:0][tc_tw_lp-1:0] tc_tt_r;
+  logic tc_lru_r;
+  wire [1:0] tc_thit = {tc_tv_r[1] & (tc_tt_r[1] == tc_task), tc_tv_r[0] & (tc_tt_r[0] == tc_task)};
+  wire tc_known = |tc_thit;
+  wire tc_alloc = tc_hot & ~tc_known;
+  wire tc_t = tc_known ? tc_thit[1] : tc_lru_r;
+  // running task and learned next task per slot
+  logic tc_run_v_r, tc_run_r;
+  logic [1:0] tc_nv_r;
+  logic [1:0] tc_next_r;
+  wire tc_switch_in = tc_sret_u & ~tc_off_r & tc_known & (~tc_run_v_r | (tc_run_r != tc_t));
+  wire tc_same = tc_sret_u & ~tc_off_r & tc_known & tc_run_v_r & (tc_run_r == tc_t);
+  logic tc_chained_r;
+  // pending synthesized writes, drained one per cycle: relearn configs
+  // first, then kernel slots, then user slots
+  logic [3:0] tc_pcfg_r, tc_ptrig_r;
+  logic tc_pclose_r;
+  wire tc_sw_d = sw_dconfig_v | sw_dtrig_v;
+  wire tc_pop = ~tc_sw_d & ~tc_off_r & ((|tc_pcfg_r) | (|tc_ptrig_r) | tc_pclose_r);
+  wire tc_pop_close = ~(|tc_pcfg_r) & ~(|tc_ptrig_r);
+  wire tc_pop_cfg = |tc_pcfg_r;
+  logic [1:0] tc_pop_slot;
+  always_comb
+    if (tc_pop_cfg)
+      tc_pop_slot = tc_pcfg_r[0] ? 2'd0 : tc_pcfg_r[1] ? 2'd1 : tc_pcfg_r[2] ? 2'd2 : 2'd3;
+    else
+      tc_pop_slot = tc_ptrig_r[2] ? 2'd2 : tc_ptrig_r[3] ? 2'd3 : tc_ptrig_r[0] ? 2'd0 : 2'd1;
+  wire [3:0] tc_pop_mask = tc_pop ? (4'b1 << tc_pop_slot) : '0;
+  wire tc_chain = tc_same & ~tc_chained_r & tc_nv_r[tc_t] & (tc_next_r[tc_t] != tc_t);
+  wire tc_close = tc_same & ~tc_chain;
+  logic [3:0] tc_cfg_set, tc_trig_set;
+  always_comb begin
+    tc_cfg_set = '0;
+    tc_trig_set = '0;
+    if (tc_alloc) begin
+      tc_cfg_set[tc_t] = 1'b1;
+      tc_cfg_set[2+tc_t] = 1'b1;
+    end
+    if (tc_hot) tc_trig_set[2+tc_t] = 1'b1;
+    if (tc_chain) tc_trig_set[tc_next_r[tc_t]] = 1'b1;
+    if (tc_switch_in) tc_trig_set[tc_t] = 1'b1;
+  end
+  always_ff @(posedge clk_i)
+    if (reset_i) begin
+      tc_off_r <= 1'b0;
+      tc_ev_r <= '0;
+      tc_erep_r <= '0;
+      tc_tv_r <= '0;
+      tc_lru_r <= 1'b0;
+      tc_run_v_r <= 1'b0;
+      tc_nv_r <= '0;
+      tc_pcfg_r <= '0;
+      tc_ptrig_r <= '0;
+      tc_pclose_r <= 1'b0;
+      tc_chained_r <= 1'b0;
+    end
+    else begin
+      if (sw_dtrig_v) tc_off_r <= 1'b1;
+      if (tc_ecall & ~tc_off_r) begin
+        if (|tc_ehit) begin
+          if (tc_ecnt_r[tc_ei] != 4'hf) tc_ecnt_r[tc_ei] <= tc_ecnt_r[tc_ei] + 1'b1;
+        end
+        else begin
+          tc_ev_r[tc_erep_r] <= 1'b1;
+          tc_epc_r[tc_erep_r] <= tc_epc;
+          tc_ecnt_r[tc_erep_r] <= 4'd1;
+          tc_erep_r <= tc_erep_r + 1'b1;
+        end
+      end
+      if (tc_alloc) begin
+        tc_tv_r[tc_t] <= 1'b1;
+        tc_tt_r[tc_t] <= tc_task;
+        tc_nv_r[tc_t] <= 1'b0;
+        // the other slot's learned successor may name the evicted task
+        if (tc_next_r[~tc_t] == tc_t) tc_nv_r[~tc_t] <= 1'b0;
+      end
+      if (tc_hot) begin
+        tc_lru_r <= ~tc_t;
+        tc_run_v_r <= 1'b1;
+        tc_run_r <= tc_t;
+      end
+      if (tc_sret_u & ~tc_off_r) begin
+        tc_run_v_r <= tc_known;
+        tc_run_r <= tc_t;
+        if (tc_switch_in & tc_run_v_r) begin
+          tc_nv_r[tc_run_r] <= 1'b1;
+          tc_next_r[tc_run_r] <= tc_t;
+        end
+      end
+      if (tc_switch_in) tc_chained_r <= 1'b0;
+      else if (tc_chain) tc_chained_r <= 1'b1;
+      tc_pcfg_r <= (tc_pcfg_r & ~(tc_pop_cfg ? tc_pop_mask : '0)) | tc_cfg_set;
+      tc_ptrig_r <= (tc_ptrig_r & ~((tc_pop_cfg | tc_pop_close) ? '0 : tc_pop_mask)) | tc_trig_set;
+      tc_pclose_r <= (tc_pclose_r & ~(tc_pop & tc_pop_close)) | tc_close;
+    end
+  assign tc_itrig_v = tc_hot;
+  assign dcache_replay_config_v_o = sw_dconfig_v | (tc_pop & tc_pop_cfg);
+  assign dcache_replay_trigger_v_o = sw_dtrig_v | (tc_pop & ~tc_pop_cfg);
+  assign dcache_replay_payload_o = ~tc_pop ? csr_data_li
+    : tc_pop_close ? dword_width_gp'(4'b1000) : dword_width_gp'(tc_pop_slot);
+`else
+  assign tc_itrig_v = 1'b0;
+  assign dcache_replay_config_v_o = sw_dconfig_v;
+  assign dcache_replay_trigger_v_o = sw_dtrig_v;
   assign dcache_replay_payload_o = csr_data_li;
+`endif
 
   always_ff @(posedge clk_i)
     if (reset_i)
