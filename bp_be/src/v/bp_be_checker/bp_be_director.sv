@@ -215,6 +215,11 @@ module bp_be_director
       fe_cmd_li = 'b0;
       fe_cmd_v_li = 1'b0;
       fe_cmd_pc_redirect_operands = '0;
+      // The FE loads its shadow ASID on trap, interrupt, eret and translation
+      // redirects; without this every such redirect reset the ITLB tag to 0,
+      // so ITLB entries of distinct address spaces aliased after a flush-free
+      // satp switch. Context-switch redirects below override it.
+      fe_cmd_pc_redirect_operands.asid = commit_pkt_cast_i.asid_n;
 
       if (commit_pkt_cast_i.resume)
         begin
