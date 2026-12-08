@@ -1233,7 +1233,13 @@ module bp_be_csr
   logic [1:0] tc_nv_r;
   logic [1:0] tc_next_r;
   wire tc_switch_in = tc_sret_u & ~tc_off_r & tc_known & (~tc_run_v_r | (tc_run_r != tc_t));
-  wire tc_same = tc_sret_u & ~tc_off_r & tc_known & tc_run_v_r & (tc_run_r == tc_t);
+  // A return to the same task ends a kernel episode only after a hot ecall:
+  // an interrupt or fault taken in the middle of user work (e.g. the Linux
+  // timer tick) returns with sret too, and must neither close the user's
+  // recording window nor chain the next task's slot (sim hwrec_trapctx with
+  // TC_MIDTRAP=1: learned user turns 1.8k -> 5.2k without this).
+  logic tc_call_r;
+  wire tc_same = tc_sret_u & ~tc_off_r & tc_known & tc_run_v_r & (tc_run_r == tc_t) & tc_call_r;
   logic tc_chained_r;
   // pending synthesized writes, drained one per cycle: relearn configs
   // first, then kernel slots, then user slots
@@ -1277,6 +1283,7 @@ module bp_be_csr
       tc_ptrig_r <= '0;
       tc_pclose_r <= 1'b0;
       tc_chained_r <= 1'b0;
+      tc_call_r <= 1'b0;
     end
     else begin
       if (sw_dtrig_v) tc_off_r <= 1'b1;
@@ -1311,6 +1318,8 @@ module bp_be_csr
           tc_next_r[tc_run_r] <= tc_t;
         end
       end
+      if (tc_hot) tc_call_r <= 1'b1;
+      else if (tc_sret_u) tc_call_r <= 1'b0;
       if (tc_switch_in) tc_chained_r <= 1'b0;
       else if (tc_chain) tc_chained_r <= 1'b1;
       tc_pcfg_r <= (tc_pcfg_r & ~(tc_pop_cfg ? tc_pop_mask : '0)) | tc_cfg_set;
