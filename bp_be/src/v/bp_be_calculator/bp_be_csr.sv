@@ -1258,10 +1258,23 @@ module bp_be_csr
   wire [3:0] tc_pop_mask = tc_pop ? (4'b1 << tc_pop_slot) : '0;
   wire tc_chain = tc_same & ~tc_chained_r & tc_nv_r[tc_t] & (tc_next_r[tc_t] != tc_t);
   wire tc_close = tc_same & ~tc_chain;
+  // Stale footprints: a task whose page mappings change gets new physical
+  // pages, and its learned user slot would replay the old ones forever
+  // (Dromajo replay of the board benchmark: the long-lived foreground's slot
+  // kept its first run's buffer while each new background task relearned).
+  // RISC-V Linux issues an address-specific sfence.vma (rs1 != x0) when it
+  // installs or removes a user PTE (page fault, munmap); a global flush
+  // (rs1 == x0, e.g. switch_mm) does not count. The task last returned to user
+  // mode is marked stale, and its next switch-in relearns its user slot.
+  wire tc_sfence_addr = retire_pkt_cast_i.special.sfence_vma & retire_pkt_cast_i.instret
+    & (retire_pkt_cast_i.instr.t.rtype.rs1_addr != '0);
+  logic [1:0] tc_stale_r;
+  wire tc_relearn = tc_switch_in & tc_stale_r[tc_t];
   logic [3:0] tc_cfg_set, tc_trig_set;
   always_comb begin
     tc_cfg_set = '0;
     tc_trig_set = '0;
+    if (tc_relearn) tc_cfg_set[tc_t] = 1'b1;
     if (tc_alloc) begin
       tc_cfg_set[tc_t] = 1'b1;
       tc_cfg_set[2+tc_t] = 1'b1;
@@ -1284,6 +1297,7 @@ module bp_be_csr
       tc_pclose_r <= 1'b0;
       tc_chained_r <= 1'b0;
       tc_call_r <= 1'b0;
+      tc_stale_r <= '0;
     end
     else begin
       if (sw_dtrig_v) tc_off_r <= 1'b1;
@@ -1298,6 +1312,8 @@ module bp_be_csr
           tc_erep_r <= tc_erep_r + 1'b1;
         end
       end
+      if (tc_sfence_addr & tc_run_v_r & ~tc_off_r) tc_stale_r[tc_run_r] <= 1'b1;
+      if (tc_relearn | tc_alloc) tc_stale_r[tc_t] <= 1'b0;
       if (tc_alloc) begin
         tc_tv_r[tc_t] <= 1'b1;
         tc_tt_r[tc_t] <= tc_task;

@@ -149,7 +149,13 @@ module bp_dcache_replay_ctrl
   // different slot replays, so only the active slot is write-protected.
 `ifdef BP_REPLAY_HWREC
   wire table_write_ok = ~sequence_busy | (entry_write_slot_i != active_slot_r);
-  wire config_write_ok = ~sequence_busy | (config_write_slot_i != active_slot_r);
+  // A count-0 write (relearn) always applies: it only ends the slot's
+  // running sequence early. Dropping it while the slot replayed (a chained
+  // TRAPCTX trigger at the owner's switch-in) left the stale count in place,
+  // so the slot replayed its old lines and the relearned entries recorded
+  // during that replay were dropped by table_write_ok.
+  wire config_write_ok = ~sequence_busy | (config_write_slot_i != active_slot_r)
+    | (config_write_count_i == '0);
 `else
   wire table_write_ok = ~sequence_busy;
   wire config_write_ok = ~sequence_busy;
