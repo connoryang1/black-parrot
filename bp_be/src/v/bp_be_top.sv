@@ -201,6 +201,9 @@ module bp_be_top
   logic [num_contexts_p-1:0][thread_id_width_p-1:0] virtual_context_slot_r;
   logic [num_threads_p-1:0][context_id_width_p-1:0] physical_thread_context_id_r;
   logic [context_id_width_p-1:0] current_virtual_context_id_r;
+  // CSR-unit replay outputs, merged with BP_REPLAY_CTXSLOT triggers at the end.
+  logic csr_itrig_v_lo, csr_dconfig_v_lo, csr_dtrig_v_lo;
+  logic [dword_width_gp-1:0] csr_dpayload_lo;
   logic [thread_id_width_p-1:0] current_physical_thread_id_lo;
   logic fast_ctxtsw_v_lo;
   logic [thread_id_width_p-1:0] fast_ctxtsw_old_physical_thread_id_lo;
@@ -1668,7 +1671,7 @@ module bp_be_top
      ,.icache_prefix_entry_paddr_o(icache_prefix_entry_paddr_o)
      ,.icache_prefix_count_v_o(icache_prefix_count_v_o)
      ,.icache_prefix_count_o(icache_prefix_count_o)
-     ,.icache_prefix_trigger_v_o(icache_prefix_trigger_v_o)
+     ,.icache_prefix_trigger_v_o(csr_itrig_v_lo)
      ,.icache_prefix_trigger_range_v_o(icache_prefix_trigger_range_v_o)
      ,.icache_prefix_trigger_start_o(icache_prefix_trigger_start_o)
      ,.icache_prefix_trigger_count_o(icache_prefix_trigger_count_o)
@@ -1678,9 +1681,9 @@ module bp_be_top
      ,.physical_preview_paddr_o(physical_preview_paddr_o)
      ,.dcache_replay_status_i(dcache_replay_status_i)
      ,.dcache_replay_entry_v_o(dcache_replay_entry_v_o)
-     ,.dcache_replay_config_v_o(dcache_replay_config_v_o)
-     ,.dcache_replay_trigger_v_o(dcache_replay_trigger_v_o)
-     ,.dcache_replay_payload_o(dcache_replay_payload_o)
+     ,.dcache_replay_config_v_o(csr_dconfig_v_lo)
+     ,.dcache_replay_trigger_v_o(csr_dtrig_v_lo)
+     ,.dcache_replay_payload_o(csr_dpayload_lo)
      ,.dcache_replay_v_i(dcache_replay_v_i)
      ,.dcache_replay_paddr_i(dcache_replay_paddr_i)
      ,.dcache_replay_yumi_o(dcache_replay_yumi_o)
@@ -1694,5 +1697,50 @@ module bp_be_top
      ,.context_cache_drain_ready_o(context_cache_calculator_drain_ready_lo)
      ,.register_seed_ready_o(register_seed_ready_lo)
      );
+
+  // Replay triggers driven by hardware context switches (BP_REPLAY_CTXSLOT).
+  // Each logical context owns D replay slot ctx[1:0]: whenever the active
+  // logical context changes (resident switch or nonresident restore), the
+  // incoming context's slot is triggered, so it replays the footprint learned
+  // in that context's earlier turns, or opens a new learning window that the
+  // next switch closes. Contexts 0 and 1 are user contexts whose slot trigger
+  // also replays their user-code range (BP_REPLAY_HWREC_UCODE); contexts 2 and
+  // 3 are kernel-service contexts and also trigger the kernel code table. A
+  // software D trigger turns this off for the rest of the run, so software-
+  // driven tests see the original behaviour.
+`ifdef BP_REPLAY_CTXSLOT
+  logic [context_id_width_p-1:0] cs_prev_r;
+  logic cs_off_r, cs_pend_r;
+  logic [1:0] cs_slot_r;
+  wire cs_switch = (current_virtual_context_id_r != cs_prev_r) & ~cs_off_r;
+  wire [1:0] cs_new = 2'(current_virtual_context_id_r);
+  wire cs_pop = cs_pend_r & ~csr_dconfig_v_lo & ~csr_dtrig_v_lo;
+  always_ff @(posedge clk_i) begin
+    if (reset_i) begin
+      cs_prev_r <= '0;
+      cs_off_r <= 1'b0;
+      cs_pend_r <= 1'b0;
+      cs_slot_r <= '0;
+    end
+    else begin
+      cs_prev_r <= current_virtual_context_id_r;
+      if (csr_dtrig_v_lo) cs_off_r <= 1'b1;
+      if (cs_switch) begin
+        cs_pend_r <= 1'b1;
+        cs_slot_r <= cs_new;
+      end
+      else if (cs_pop) cs_pend_r <= 1'b0;
+    end
+  end
+  assign icache_prefix_trigger_v_o = csr_itrig_v_lo | (cs_switch & cs_new[1]);
+  assign dcache_replay_config_v_o = csr_dconfig_v_lo;
+  assign dcache_replay_trigger_v_o = csr_dtrig_v_lo | cs_pop;
+  assign dcache_replay_payload_o = cs_pop ? dword_width_gp'(cs_slot_r) : csr_dpayload_lo;
+`else
+  assign icache_prefix_trigger_v_o = csr_itrig_v_lo;
+  assign dcache_replay_config_v_o = csr_dconfig_v_lo;
+  assign dcache_replay_trigger_v_o = csr_dtrig_v_lo;
+  assign dcache_replay_payload_o = csr_dpayload_lo;
+`endif
 
 endmodule
