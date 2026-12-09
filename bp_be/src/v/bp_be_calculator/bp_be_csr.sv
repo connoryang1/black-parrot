@@ -938,6 +938,8 @@ module bp_be_csr
   assign commit_pkt_cast_o.pte_leaf          = retire_pkt_cast_i.data;
   assign commit_pkt_cast_o.priv_n            = priv_mode_n;
   assign commit_pkt_cast_o.translation_en_n  = translation_en_n;
+  // Next-state ASID: every FE redirect carries it so ITLB tags follow satp.
+  assign commit_pkt_cast_o.asid_n            = satp_li.asid[0+:asid_width_p];
   assign commit_pkt_cast_o.exception         = exception_v_lo;
   // Debug mode acts as a pseudo-interrupt
   assign commit_pkt_cast_o._interrupt        = interrupt_v_lo | enter_debug;

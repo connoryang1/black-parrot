@@ -183,6 +183,7 @@
       bp_be_pte_leaf_s                pte_leaf;                                                    \
       logic [rv64_priv_width_gp-1:0]  priv_n;                                                      \
       logic                           translation_en_n;                                            \
+      logic [asid_width_mp-1:0]       asid_n;                                                      \
       logic                           exception;                                                   \
       logic                           _interrupt;                                                  \
       logic                           resume;                                                      \
@@ -256,7 +257,7 @@
   , localparam branch_pkt_width_lp = `bp_be_branch_pkt_width(vaddr_width_mp) \
   , localparam retire_pkt_width_lp = `bp_be_retire_pkt_width(vaddr_width_mp, fetch_ptr_mp, issue_ptr_mp) \
   , localparam pte_leaf_width_lp = `bp_be_pte_leaf_width(paddr_width_mp) \
-  , localparam commit_pkt_width_lp = `bp_be_commit_pkt_width(vaddr_width_mp, paddr_width_mp, fetch_ptr_mp, issue_ptr_mp) \
+  , localparam commit_pkt_width_lp = `bp_be_commit_pkt_width(vaddr_width_mp, paddr_width_mp, asid_width_mp, fetch_ptr_mp, issue_ptr_mp) \
   , localparam wb_pkt_width_lp = `bp_be_wb_pkt_width(vaddr_width_mp) \
   , localparam trans_info_width_lp = `bp_be_trans_info_width(paddr_width_mp, asid_width_mp) \
   , localparam decode_info_width_lp = `bp_be_decode_info_width \
@@ -283,8 +284,8 @@
   `define bp_be_pte_leaf_width(paddr_width_mp) \
     (paddr_width_mp-page_offset_width_gp+8)
 
-  `define bp_be_commit_pkt_width(vaddr_width_mp, paddr_width_mp, fetch_ptr_mp, issue_ptr_mp) \
-    (5+vaddr_width_mp+`bp_be_pte_leaf_width(paddr_width_mp)+3*vaddr_width_mp+instr_width_gp+fetch_ptr_mp+issue_ptr_mp+rv64_priv_width_gp+19)
+  `define bp_be_commit_pkt_width(vaddr_width_mp, paddr_width_mp, asid_width_mp, fetch_ptr_mp, issue_ptr_mp) \
+    (5+vaddr_width_mp+`bp_be_pte_leaf_width(paddr_width_mp)+3*vaddr_width_mp+instr_width_gp+fetch_ptr_mp+issue_ptr_mp+rv64_priv_width_gp+asid_width_mp+19)
 
   `define bp_be_wb_pkt_width(vaddr_width_mp) \
     (3+reg_addr_width_gp+dpath_width_gp+$bits(rv64_fflags_s)+thread_id_width_p)
