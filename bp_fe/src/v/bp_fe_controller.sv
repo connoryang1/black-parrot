@@ -171,7 +171,19 @@ module bp_fe_controller
   // depended on the redirect address/flush path, forming a routed LUT loop.
   // Capture only after the BE has completed any nonresident restore, then hold
   // the payload stable until the forced I-cache request is accepted.
-  wire ctxtsw_capture_v = ctxtsw_v_i & is_run & ~ctxtsw_pending_r;
+  // A fetch exception (I-cache/ITLB miss, fault) parks the FE in e_wait until
+  // the BE answers it. Any context redirect the BE offers then belongs to an
+  // older instruction (the switching CSR write was fetched before the FE
+  // stopped), so the exception is on the outgoing context's wrong path: accept
+  // the redirect there too and return to e_run to fetch the target. Waiting
+  // for e_run deadlocked: the BE sends no fallback command for a launched or
+  // nonresident-restored switch, and the flushed exception is never answered
+  // (sim mt_hwrec_ctxsw_test with replay: a speculative miss past the switch
+  // back to user A, both the resident launch and the nonresident restore).
+  // A WFI wait (e_op_wait) does not qualify.
+  logic wait_exc_r;
+  wire ctxtsw_rdy_state = is_run | (is_wait & wait_exc_r);
+  wire ctxtsw_capture_v = ctxtsw_v_i & ctxtsw_rdy_state & ~ctxtsw_pending_r;
   wire ctxtsw_accept_v  = ctxtsw_pending_r & is_run & icache_yumi_i & ~ctxtsw_cancel_i;
 
   always_ff @(posedge clk_i)
@@ -227,7 +239,7 @@ module bp_fe_controller
   assign attaboy_br_metadata_fwd_o = fe_cmd_cast_i.operands.attaboy.branch_metadata_fwd;
 
   assign state_reset_v_o = state_reset_v;
-  assign ctxtsw_ready_o  = is_run & ~ctxtsw_pending_r;
+  assign ctxtsw_ready_o  = ctxtsw_rdy_state & ~ctxtsw_pending_r;
   assign ctxtsw_yumi_o   = ctxtsw_capture_v;
   // This historical midpoint has no safe refill-cancellation handshake.
   // Keep redirects pending until the in-flight refill completes instead of
@@ -329,7 +341,7 @@ module bp_fe_controller
             tl_flush_o = 1'b1;
             tv_flush_o = 1'b1;
 
-            state_n = cmd_nonattaboy_v ? e_run : state_r;
+            state_n = (cmd_nonattaboy_v | ctxtsw_pending_r) ? e_run : state_r;
           end
         e_resume:
           begin
@@ -399,5 +411,11 @@ module bp_fe_controller
         state_r <= e_reset;
     else
         state_r <= state_n;
+
+  always_ff @(posedge clk_i)
+    if (reset_i)
+      wait_exc_r <= 1'b0;
+    else
+      wait_exc_r <= (state_n == e_wait) & (is_wait ? wait_exc_r : fetch_exception_v);
 
 endmodule
