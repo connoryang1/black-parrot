@@ -282,6 +282,12 @@ module bp_be_director
           fe_cmd_li.npc                                    = commit_pkt_cast_i.npc;
           fe_cmd_pc_redirect_operands.subopcode            = e_subop_resume;
           fe_cmd_pc_redirect_operands.branch_metadata_fwd  = current_thread_metadata_li;
+          // The launched switch already loaded the target's privilege,
+          // translation and ASID into the FE shadow state. Restore the
+          // committed state: a cancelling trap must fetch its handler
+          // untranslated, and any cancel must fetch under the caller's ASID.
+          fe_cmd_pc_redirect_operands.priv                 = commit_pkt_cast_i.priv_n;
+          fe_cmd_pc_redirect_operands.translation_en       = commit_pkt_cast_i.translation_en_n;
           fe_cmd_li.operands.pc_redirect_operands          = fe_cmd_pc_redirect_operands;
 
           fe_cmd_v_li = 1'b1;

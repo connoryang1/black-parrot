@@ -145,6 +145,8 @@ module bp_fe_controller
   wire interrupt_v   = pc_redirect_v & (fe_cmd_cast_i.operands.pc_redirect_operands.subopcode == e_subop_interrupt);
   wire trap_v        = pc_redirect_v & (fe_cmd_cast_i.operands.pc_redirect_operands.subopcode == e_subop_trap);
   wire translation_v = pc_redirect_v & (fe_cmd_cast_i.operands.pc_redirect_operands.subopcode == e_subop_translation_switch);
+  // Resume redirects carry the committed privilege, translation and ASID.
+  wire resume_v      = pc_redirect_v & (fe_cmd_cast_i.operands.pc_redirect_operands.subopcode == e_subop_resume);
   // Unsupported
   //wire context_v     = pc_redirect_v & (fe_cmd_cast_i.operands.pc_redirect_operands.subopcode == e_subop_context_switch);
 
@@ -234,13 +236,13 @@ module bp_fe_controller
   // using force_i to abandon shared I-cache SRAM traffic.
   assign icache_miss_abort_o = 1'b0;
 
-  assign shadow_priv_w_o = state_reset_v | trap_v | interrupt_v | eret_v | context_switch_v | ctxtsw_accept_v;
+  assign shadow_priv_w_o = state_reset_v | trap_v | resume_v | interrupt_v | eret_v | context_switch_v | ctxtsw_accept_v;
   assign shadow_priv_o = ctxtsw_accept_v ? ctxtsw_priv_r : fe_cmd_cast_i.operands.pc_redirect_operands.priv;
 
-  assign shadow_translation_en_w_o = state_reset_v | trap_v | interrupt_v | eret_v | translation_v | context_switch_v | ctxtsw_accept_v;
+  assign shadow_translation_en_w_o = state_reset_v | trap_v | resume_v | interrupt_v | eret_v | translation_v | context_switch_v | ctxtsw_accept_v;
   assign shadow_translation_en_o = ctxtsw_accept_v ? ctxtsw_translation_en_r : fe_cmd_cast_i.operands.pc_redirect_operands.translation_en;
 
-  assign shadow_asid_w_o = state_reset_v | trap_v | interrupt_v | eret_v | translation_v | context_switch_v | ctxtsw_accept_v;
+  assign shadow_asid_w_o = state_reset_v | trap_v | resume_v | interrupt_v | eret_v | translation_v | context_switch_v | ctxtsw_accept_v;
   assign shadow_asid_o   = ctxtsw_accept_v ? ctxtsw_asid_r : fe_cmd_cast_i.operands.pc_redirect_operands.asid;
 
   assign itlb_w_vtag_o = fe_cmd_cast_i.npc[vaddr_width_p-1-:vtag_width_p];
